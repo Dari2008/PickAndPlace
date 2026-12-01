@@ -5,13 +5,14 @@
  * distance / speed; STATUS, REPORT, WAIT, HOME, PROBE, SENSORS, outputs, GET / SET
  * behave like the firmware (octopus-fw/src/app.cpp). Simulated feeders for PROBE
  * sit at the E1 positions in PAP_SIM_FEEDERS (default "40,110,180"). The simulated load cell is at
- * loadcell_x / _y; the tip of the vacuum nozzle reaches head2_reach + Nozzles::simTipDz(mounted).
+ * loadcell_x / _y; the tip of the vacuum nozzle reaches worktop_z_nozzle + Nozzles::simTipDz(mounted).
  * Used for development on a PC and by the tests.
  * -----------------------------------------------------------------------------
  */
 #pragma once
 
 #include <cstdlib>
+#include <array>
 #include <deque>
 #include <map>
 #include <string>
@@ -26,6 +27,8 @@ public:
     bool write(const std::string &line) override;
     bool readLine(std::string &line, int timeoutMs, bool &broken) override;
     std::string name() const override { return "sim"; }
+    // tests: every MOVE / JOG target (x, y, z) is appended here while set
+    static std::vector<std::array<float, 3>> *moveLog;
 
 private:
     struct Seg

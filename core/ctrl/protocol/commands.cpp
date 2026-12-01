@@ -1,3 +1,4 @@
+#include <atomic>
 #include "commands.h"
 #include <cstring>
 #include <strings.h>
@@ -15,6 +16,10 @@ struct Command
 };
 
 static std::string g_line;
+static std::atomic<uint32_t> g_halts{0};
+
+void cmdTest(Port &, Args &); // cmd_test.cpp
+void cmdKeepout(Port &, Args &); // cmd_keepout.cpp
 
 static const Command TABLE[] PROGMEM = {
     {"HELP", cmdHelp}, {"INFO", cmdInfo}, {"STATUS", cmdStatus}, {"REPORT", cmdReport}, {"WAIT", cmdWait}, {"LOG", cmdLog},
@@ -29,8 +34,8 @@ static const Command TABLE[] PROGMEM = {
     {"GET", cmdGet}, {"SET", cmdSet}, {"RELOAD", cmdReload}, {"DEFAULTS", cmdDefaults},
     {"FEEDERS", cmdFeeders}, {"FEEDER", cmdFeeder}, {"POCKET", cmdPocket}, {"SCAN", cmdScan}, {"NFC", cmdNfc},
     {"LIGHT", cmdLight}, {"TMC", cmdTmc}, {"OCTO", cmdOcto},
-    {"CAM", cmdCam}, {"VACUUM", cmdVacuum}, {"JOY", cmdJoy}, {"CAL", cmdCal}, {"SCREEN", cmdScreen},
-    {"NOZZLES", cmdNozzles}, {"SETTINGS", cmdSettings}, {"OCTOSD", cmdOctoSd}, {"LOADCELL", cmdLoadcell}, {"SGTEST", cmdSgTest}, {"FINDLEN", cmdFindLen}, {"NOZZLE", cmdNozzle},
+    {"CAM", cmdCam}, {"BOARD", cmdBoard}, {"VACUUM", cmdVacuum}, {"JOY", cmdJoy}, {"CAL", cmdCal}, {"SCREEN", cmdScreen},
+    {"NOZZLES", cmdNozzles}, {"SETTINGS", cmdSettings}, {"OCTOSD", cmdOctoSd}, {"LOADCELL", cmdLoadcell}, {"SGTEST", cmdSgTest}, {"FINDLEN", cmdFindLen}, {"NOZZLE", cmdNozzle}, {"TEST", cmdTest}, {"KEEPOUT", cmdKeepout},
 };
 static const uint8_t COUNT = sizeof(TABLE) / sizeof(TABLE[0]);
 
@@ -43,7 +48,7 @@ static void announceChange(const char *name, const std::string &line)
         what = "settings";
     else if ((!strcmp(name, "FEEDER") || !strcmp(name, "POCKET")) && line.find('=') != std::string::npos)
         what = "feeders";
-    else if (!strcmp(name, "NOZZLE"))
+    else if (!strcmp(name, "NOZZLE") || !strcmp(name, "TEST"))
         what = "nozzles";
     if (!what)
         return;
@@ -88,14 +93,22 @@ namespace commands
             return line.size() >= n && strncasecmp(line.c_str(), w, n) == 0 && (line.size() == n || line[n] == ' ');
         };
         if (is("ESTOP"))
+        {
+            g_halts++;
             octo.urgent("ESTOP");
+        }
         else if (is("HALT") && !runner.active() && !feederScan.active()) // as cmdHalt: not during a job
+        {
+            g_halts++;
             octo.urgent("HALT");
+        }
     }
+
+    uint32_t haltCount() { return g_halts; }
 
     bool jogVelocity(const std::string &line)
     {
-        if (runner.active() || feederScan.active())
+        if ((runner.active() && runner.state() != RUN_LOCATE) || feederScan.active())
             return false;
         octo.postJog(line);
         motion.invalidateTargets();
@@ -104,7 +117,7 @@ namespace commands
 
     bool refuseIfBusy(Port &port)
     {
-        if (runner.active())
+        if (runner.active() && runner.state() != RUN_LOCATE) // LOCATE_BOARD: the operator moves the head
         {
             out::error(port.io, PSTR("busy: a job is running"));
             return true;

@@ -4,7 +4,8 @@
 //   CAM <bottom|top> INFO                             cam name= ok= dev= w= h= sim= error=
 //   CAM bottom MEASURE                                part ok= dx= dy= angle= w= h= error=
 //   CAM top FIDUCIAL | POCKET                         feature ok= dx= dy= error=   (mm from the image centre)
-//   CAM <bottom|top> SAVE <path.jpg>                  saved path=
+//   CAM <bottom|top> SAVE <path.jpg> [VIEW]           saved path=   (VIEW: turned / flipped like the live picture,
+//                                                     cam_*_turn / _flip_x / _flip_y; FRAME always is)
 //   CAM top QR                                        qr text=   (QR code nearest the picture centre)
 //   VACUUM                                            vacuum hpa= baseline= drop= part= sensor=
 //   JOY                                               joy x= y= raw_x= raw_y= button=
@@ -30,6 +31,13 @@
 //   CAL EXPOSURE BOTTOM | TOP [AUTO]   light on, automatic exposure until steady, then the same
 //                            brightness as a fixed exposure -> cam_*_exposure (AUTO: -1 = automatic)
 //   CAL VACUUM BASE | OPEN | BLOCKED   pump off / nozzle open / nozzle blocked -> vac_baseline, vac_pick_min
+//   CAL XY <position>        head position now (after the joystick stopped) -> <position>_x / _y
+//   CAL ZMIN PLACE | PICK | PASTE [OFF]   Z now = lowest Z there, absolute (place_ / pick_ / paste_min_z)
+//   CAL Z NOZZLE | PASTE     tip touches the worktop now -> worktop_z_nozzle / worktop_z_paste (the lowest heights of that
+//                            head keep their seesaw Z)
+//   CAL Z PICK | TEST        Z now, absolute: where it picks at a feeder -> pick_z, sets a test part down -> test_place_z
+//   CAL Z RACK | PARK | PUSHOFF | SAFE | CAMERA   seesaw Z now -> nozzle_z_pick / nozzle_z_drop / nozzle_z_off / nozzle_z_safe /
+//                            cam_bottom_z
 //   CAL JOY CENTER | RANGE [ms=5000]   joystick centre / full circles for min / max
 #include "commands.h"
 #include <motion.h>
@@ -158,7 +166,7 @@ void cmdCam(Port &port, Args &args)
         args.kv(PSTR("cross"), cross, bad);
         const float cx = cam == vision::BOTTOM ? settings.camBottomCenter[0] : -1;
         const float cy = cam == vision::BOTTOM ? settings.camBottomCenter[1] : -1;
-        const std::string jpg = cams.jpeg(cam, (int)q, (int)w, cross != 0, cx, cy);
+        const std::string jpg = cams.jpeg(cam, (int)q, (int)w, cross != 0, cx, cy, true, settings.camView(cam));
         if (jpg.empty())
         {
             out::error(p, PSTR("no picture yet"));
@@ -208,7 +216,7 @@ void cmdCam(Port &port, Args &args)
     if (args.is(2, PSTR("SAVE")) && args.count() >= 4)
     {
         char path[PATH_MAX_LEN];
-        if (!commands::resolvePath(port, args[3], path) || !vision::capture((vision::Cam)cam, path))
+        if (!commands::resolvePath(port, args[3], path) || !vision::capture((vision::Cam)cam, path, args.is(4, PSTR("VIEW"))))
         {
             out::error(p, PSTR("can't save the picture"));
             return;
@@ -396,6 +404,33 @@ static bool headPosition(float &x, float &y)
     return true;
 }
 
+// End of travel of X / Y once homed, 0 = no limit
+static float travelEnd(int axis)
+{
+    const OctoStatus s = octo.status();
+    return s.valid && s.homed ? octo.valueNum(axis == OX ? "travel_x" : "travel_y", 0) : 0;
+}
+
+// Direction for test moves of up to `reach` mm: +1, or -1 when the end of travel is in the way (a jog
+// stops there without an error, so the picture would not move)
+static float jogSign(int axis, float pos, float reach)
+{
+    const float end = travelEnd(axis);
+    return end > 0 && pos + reach > end ? -1.0f : 1.0f;
+}
+
+static bool jogSigns(float reach, float &sx, float &sy, std::string &err)
+{
+    float x, y;
+    if (!headPosition(x, y))
+    {
+        err = "no position from the motion board";
+        return false;
+    }
+    sx = jogSign(OX, x, reach), sy = jogSign(OY, y, reach);
+    return true;
+}
+
 // Nozzle / paste tip seen by the bottom camera (bottom light on for it): d = tip position relative to
 // the point on the optical axis (picture centre), mm
 static bool tipInBottomCamera(float &dx, float &dy, std::string &err, bool light = true)
@@ -450,6 +485,10 @@ static bool markInTopCamera(float &dx, float &dy, std::string &err)
 // picture centre (head would move +d), from what is left after the last move; moves = moves made.
 static const float HEAD_CENTRE_MM = 0.03f;
 static const float HEAD_PROBE_PX = 12.0f;
+static const float HEAD_PROBE_MAX = 4.0f;
+// Cross just beyond the end of travel: it goes as far as it can and measures this much at most
+static const float HEAD_EDGE_MM = 1.0f;
+static const int HEAD_MOVES = 10; // moves onto the cross (the test moves not counted)
 static bool centreOn(int cam, float &dx, float &dy, int &moves, std::string &err)
 {
     const bool bottom = cam == vision::BOTTOM;
@@ -483,24 +522,26 @@ static bool centreOn(int cam, float &dx, float &dy, int &moves, std::string &err
         octoOk("LIGHT bottom 0", e2); // it would shine into the top camera
 
     // seen position s (px) at the start, after +X and after +Y
-    float s0x, s0y, s1x = 0, s1y = 0, s2x, s2y, probe = 0.5f;
+    float s0x, s0y, s1x = 0, s1y = 0, s2x, s2y, probe = 0.5f, sgX, sgY;
+    if (!jogSigns(HEAD_PROBE_MAX, sgX, sgY, err))
+        return false;
     if (!look(s0x, s0y))
         return false;
     for (;;)
     {
-        if (!jog(probe, 0) || !look(s1x, s1y))
+        if (!jog(sgX * probe, 0) || !look(s1x, s1y))
             return false;
-        if (hypotf(s1x - s0x, s1y - s0y) >= HEAD_PROBE_PX || probe >= 4)
+        if (hypotf(s1x - s0x, s1y - s0y) >= HEAD_PROBE_PX || probe >= HEAD_PROBE_MAX)
             break;
-        if (!jog(-probe, 0)) // back, then a bigger test move
+        if (!jog(-sgX * probe, 0)) // back, then a bigger test move
             return false;
         probe *= 2;
     }
-    if (!jog(-probe, probe) || !look(s2x, s2y))
+    if (!jog(-sgX * probe, sgY * probe) || !look(s2x, s2y))
         return false;
     // J = change of s per head mm (columns: X, Y)
-    const float a = (s1x - s0x) / probe, c = (s1y - s0y) / probe;
-    const float b = (s2x - s0x) / probe, d = (s2y - s0y) / probe;
+    const float a = (s1x - s0x) / (sgX * probe), c = (s1y - s0y) / (sgX * probe);
+    const float b = (s2x - s0x) / (sgY * probe), d = (s2y - s0y) / (sgY * probe);
     const float det = a * d - b * c, nx = hypotf(a, c), ny = hypotf(b, d);
     // each axis must move it a few px, and in clearly different directions (sin of the angle)
     if (nx * probe < 3 || ny * probe < 3 || fabsf(det) < 0.3f * nx * ny)
@@ -513,7 +554,7 @@ static bool centreOn(int cam, float &dx, float &dy, int &moves, std::string &err
         return false;
     }
     float sx = s2x, sy = s2y, last = 1e9f;
-    for (;;)
+    for (int tries = 0;; tries++)
     {
         // head move h that brings s to 0: J h = -s
         const float hx = -(d * sx - b * sy) / det, hy = -(-c * sx + a * sy) / det;
@@ -529,19 +570,43 @@ static bool centreOn(int cam, float &dx, float &dy, int &moves, std::string &err
             err = line;
             return false;
         }
-        if (moves >= 10)
+        float px, py;
+        if (!headPosition(px, py))
         {
-            snprintf(line, sizeof(line), "still %.3f mm off after %d moves", r, moves);
+            err = "no position from the motion board";
+            return false;
+        }
+        auto inside = [](int axis, float pos, float by) {
+            const float end = travelEnd(axis);
+            return end > 0 ? std::min(std::max(pos + by, 0.0f), end) - pos : by;
+        };
+        const float mx = inside(OX, px, hx), my = inside(OY, py, hy);
+        if (hypotf(mx, my) < 0.02f)
+        {
+            // at the end of travel: what is left is known, so it can be measured
+            if (r <= HEAD_EDGE_MM)
+            {
+                dx = bottom ? -hx : hx, dy = bottom ? -hy : hy;
+                return true;
+            }
+            snprintf(line, sizeof(line), "at the end of %s travel, %.2f mm short of the cross", fabsf(hx) > fabsf(hy) ? "X" : "Y", r);
             err = line;
             return false;
         }
-        if (r > 0.2f && r > last * 0.8f)
+        if (tries >= HEAD_MOVES)
+        {
+            snprintf(line, sizeof(line), "still %.3f mm off after %d moves", r, tries);
+            err = line;
+            return false;
+        }
+        // shortened at the end of travel: it can't get closer by the whole distance
+        if (r > 0.2f && r > last * 0.8f && hypotf(mx - hx, my - hy) < 0.01f)
         {
             err = "it does not get closer (the tip / mark found is not the same each time?)";
             return false;
         }
         last = r;
-        if (!jog(hx, hy) || !look(sx, sy))
+        if (!jog(mx, my) || !look(sx, sy))
             return false;
     }
 }
@@ -618,15 +683,16 @@ static bool matrixCal(int cam, float step, float sign, float m[4], std::string &
 {
     char jog[64];
     Feature p0, px, py;
-    if (!jogAndMark(cam, nullptr, p0, err))
+    float sgX, sgY;
+    if (!jogSigns(step, sgX, sgY, err) || !jogAndMark(cam, nullptr, p0, err))
         return false;
-    snprintf(jog, sizeof(jog), "JOG x=%.4f speed=20", step);
+    snprintf(jog, sizeof(jog), "JOG x=%.4f speed=20", sgX * step);
     if (!jogAndMark(cam, jog, px, err))
         return false;
-    snprintf(jog, sizeof(jog), "JOG x=%.4f y=%.4f speed=20", -step, step);
+    snprintf(jog, sizeof(jog), "JOG x=%.4f y=%.4f speed=20", -sgX * step, sgY * step);
     if (!jogAndMark(cam, jog, py, err))
         return false;
-    snprintf(jog, sizeof(jog), "JOG y=%.4f speed=20", -step);
+    snprintf(jog, sizeof(jog), "JOG y=%.4f speed=20", -sgY * step);
     octoOk(jog, err);
     octoOk("WAIT", err);
     // With a lens calibration: measure in undistorted pixels
@@ -634,7 +700,7 @@ static bool matrixCal(int cam, float step, float sign, float m[4], std::string &
     if (cams.latest(cam, fr))
         for (Feature *f : {&p0, &px, &py})
             undistortPx(settings.cam[cam].k, fr.gray.w, fr.gray.h, f->x, f->y);
-    const float d[2][2] = {{px.x - p0.x, px.y - p0.y}, {py.x - p0.x, py.y - p0.y}};
+    const float d[2][2] = {{sgX * (px.x - p0.x), sgX * (px.y - p0.y)}, {sgY * (py.x - p0.x), sgY * (py.y - p0.y)}};
     if (!matrixFromMoves(d, step, sign, m))
     {
         err = "the mark did not move: step too small or wrong mark";
@@ -784,13 +850,16 @@ static bool gridCal(int cam, float size, float sign, float m[4], float k[2], flo
         std::vector<GridPt> p0, px, py;
         float sh[2][2];
         char jog[64];
+        float sgX, sgY;
+        if (!jogSigns(d, sgX, sgY, err))
+            return false;
         bool ok = gridPicture(cam, k, p0, w, h, err);
-        snprintf(jog, sizeof(jog), "JOG x=%.4f speed=20", d);
+        snprintf(jog, sizeof(jog), "JOG x=%.4f speed=20", sgX * d);
         ok = ok && octoOk(jog, err) && octoOk("WAIT", err) && gridPicture(cam, k, px, w, h, err);
-        snprintf(jog, sizeof(jog), "JOG x=%.4f y=%.4f speed=20", -d, d);
+        snprintf(jog, sizeof(jog), "JOG x=%.4f y=%.4f speed=20", -sgX * d, sgY * d);
         ok = ok && octoOk(jog, err) && octoOk("WAIT", err) && gridPicture(cam, k, py, w, h, err);
         std::string e2;
-        snprintf(jog, sizeof(jog), "JOG y=%.4f speed=20", -d);
+        snprintf(jog, sizeof(jog), "JOG y=%.4f speed=20", -sgY * d);
         octoOk(jog, e2);
         octoOk("WAIT", e2);
         if (!ok)
@@ -800,7 +869,7 @@ static bool gridCal(int cam, float size, float sign, float m[4], float k[2], flo
             err = "the grid did not follow the head moves";
             return false;
         }
-        Am[0] = sh[0][0] / d, Am[1] = sh[1][0] / d, Am[2] = sh[0][1] / d, Am[3] = sh[1][1] / d;
+        Am[0] = sh[0][0] / (sgX * d), Am[1] = sh[1][0] / (sgY * d), Am[2] = sh[0][1] / (sgX * d), Am[3] = sh[1][1] / (sgY * d);
         moveScale = sqrtf(fabsf(Am[0] * Am[3] - Am[1] * Am[2]) / fabsf(detA));
     }
     else
@@ -1292,6 +1361,163 @@ void cmdCal(Port &port, Args &args)
         return;
     }
 
+    if (args.is(1, PSTR("XY")))
+    {
+        // where the head stands now, after the joystick stopped -> <name>_x / _y
+        const std::string kx = std::string(args[2]) + "_x", ky = std::string(args[2]) + "_y";
+        if (args.count() != 3 || settings.find(kx.c_str()) < 0 || settings.find(ky.c_str()) < 0)
+        {
+            out::error(p, PSTR("usage: CAL XY <position> (cam_bottom, loadcell, reject, test_place ...)"));
+            return;
+        }
+        octo.call("WAIT", 60000); // the joystick may still be braking
+        const OctoReply r = octo.call("POS");
+        const Record *pos = r.first("pos");
+        if (!pos)
+        {
+            out::error(p, PSTR("motion board offline"));
+            return;
+        }
+        const float x = pos->num("x"), y = pos->num("y");
+        if (!setNum(kx.c_str(), x) || !setNum(ky.c_str(), y))
+        {
+            out::error(p, PSTR("position out of range"));
+            return;
+        }
+        if (!settings.save())
+        {
+            out::error(p, PSTR("could not write the settings file"));
+            return;
+        }
+        out::rec(p, PSTR("cal"));
+        out::str(p, PSTR("what"), args[2]);
+        out::flt(p, PSTR("x"), x, 3);
+        out::flt(p, PSTR("y"), y, 3);
+        p.println();
+        out::ok(p);
+        return;
+    }
+
+    if (args.is(1, PSTR("ZMIN")))
+    {
+        const bool paste = args.is(2, PSTR("PASTE"));
+        const char *key = paste                         ? "paste_min_z"
+                          : args.is(2, PSTR("PICK"))  ? "pick_min_z"
+                          : args.is(2, PSTR("PLACE")) ? "place_min_z"
+                                                      : nullptr;
+        if (!key || (args.count() > 3 && !args.is(3, PSTR("OFF"))))
+        {
+            out::error(p, PSTR("usage: CAL ZMIN PLACE|PICK|PASTE [OFF]"));
+            return;
+        }
+        float h = -50, z = 0; // -50 = no limit
+        if (args.count() <= 3)
+        {
+            octo.call("WAIT", 60000); // the joystick may still be braking
+            const OctoReply r = octo.call("POS");
+            const Record *pos = r.first("pos");
+            if (!pos)
+            {
+                out::error(p, PSTR("motion board offline"));
+                return;
+            }
+            z = pos->num("z");
+            if (paste ? z <= 0 : z >= 0)
+            {
+                out::error(p, paste ? PSTR("Z must be above 0: lower the paste tip first") : PSTR("Z must be below 0: lower the nozzle first"));
+                return;
+            }
+            h = z; // absolute, as taught
+        }
+        if (!setNum(key, h))
+        {
+            out::error(p, PSTR("Z out of range"));
+            return;
+        }
+        if (!settings.save())
+        {
+            out::error(p, PSTR("could not write the settings file"));
+            return;
+        }
+        out::rec(p, PSTR("cal"));
+        out::str(p, PSTR("what"), key);
+        out::flt(p, PSTR("height"), h, 3);
+        out::flt(p, PSTR("z"), z, 3);
+        p.println();
+        out::ok(p);
+        return;
+    }
+
+    if (args.is(1, PSTR("Z")))
+    {
+        const bool paste = args.is(2, PSTR("PASTE")), nozzle = args.is(2, PSTR("NOZZLE")), pick = args.is(2, PSTR("PICK"));
+        const char *key = paste                         ? "worktop_z_paste"
+                          : nozzle                      ? "worktop_z_nozzle"
+                          : pick                        ? "pick_z"
+                          : args.is(2, PSTR("TEST"))   ? "test_place_z"
+                          : args.is(2, PSTR("RACK"))   ? "nozzle_z_pick"
+                          : args.is(2, PSTR("PARK"))   ? "nozzle_z_drop"
+                          : args.is(2, PSTR("PUSHOFF")) ? "nozzle_z_off"
+                          : args.is(2, PSTR("SAFE"))   ? "nozzle_z_safe"
+                          : args.is(2, PSTR("CAMERA")) ? "cam_bottom_z"
+                                                       : nullptr;
+        if (!key)
+        {
+            out::error(p, PSTR("usage: CAL Z NOZZLE|PASTE|PICK|TEST|RACK|PARK|PUSHOFF|SAFE|CAMERA"));
+            return;
+        }
+        octo.call("WAIT", 60000); // the joystick may still be braking
+        const OctoReply r = octo.call("POS");
+        const Record *pos = r.first("pos");
+        if (!pos)
+        {
+            out::error(p, PSTR("motion board offline"));
+            return;
+        }
+        const float z = pos->num("z");
+        if (paste && z <= 0)
+        {
+            out::error(p, PSTR("Z must be above 0: lower the paste tip first"));
+            return;
+        }
+        // the rack may be so high that its heights are at or above level
+        if ((nozzle || pick || args.is(2, PSTR("TEST"))) && z >= 0)
+        {
+            out::error(p, PSTR("Z must be below 0: lower the nozzle first"));
+            return;
+        }
+        float v = z;
+        if (paste)
+            v = z;
+        else if (pick)
+        {
+            if (settings.limitZ(z, 1) > z + 0.005f)
+            {
+                char t[96];
+                snprintf(t, sizeof(t), "Z %.2f is below the lowest feeder pick Z (%.2f)", (double)z, (double)settings.minZ[1]);
+                out::error(p, t);
+                return;
+            }
+        }
+        if (!setNum(key, v))
+        {
+            out::error(p, PSTR("out of range"));
+            return;
+        }
+        if (!settings.save())
+        {
+            out::error(p, PSTR("could not write the settings file"));
+            return;
+        }
+        out::rec(p, PSTR("cal"));
+        out::str(p, PSTR("what"), key);
+        out::flt(p, PSTR("value"), v, 3);
+        out::flt(p, PSTR("z"), z, 3);
+        p.println();
+        out::ok(p);
+        return;
+    }
+
     if (args.is(1, PSTR("JOY")))
     {
         if (args.is(2, PSTR("CENTER")))
@@ -1338,5 +1564,5 @@ void cmdCal(Port &port, Args &args)
         out::ok(p);
         return;
     }
-    out::error(p, PSTR("usage: CAL TOP|BOTTOM|TOPOFFSET [MARK]|ROTSIGN|VACUUM ...|JOY ..."));
+    out::error(p, PSTR("usage: CAL TOP|BOTTOM|TOPOFFSET [MARK]|ROTSIGN|VACUUM ...|ZMIN ...|Z ...|JOY ..."));
 }

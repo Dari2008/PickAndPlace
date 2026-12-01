@@ -338,6 +338,20 @@ void Ui::watchMachine()
     }
     else if (job.state != "message" && msgOpen)
         pop();
+
+    // LOCATE_BOARD: find the board with the top camera
+    if (job.state == "locate" && contains(&boardScreen) && boardScreen.testing())
+        boardScreen.jobTakesOver(); // same screen, now OK goes to the job
+    if (job.state == "locate" && !contains(&boardScreen) && top() != &bootScreen)
+    {
+        push(&boardScreen);
+        backlight.wake();
+    }
+    else if (job.state != "locate" && contains(&boardScreen) && !boardScreen.testing())
+    {
+        while (contains(&boardScreen))
+            pop();
+    }
 }
 
 // ---------------------------------------------------------------- render

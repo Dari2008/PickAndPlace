@@ -228,7 +228,7 @@ void SdScreen::action(uint16_t id)
 
 enum
 {
-    DS_ROWS = 10 // turn 180, brightness, off after, off now
+    DS_ROWS = 10 // turn 180, SPI speed, brightness, off after, off now
 };
 
 static const uint16_t OFF_CHOICES[] = {0, 1, 2, 5, 10, 15, 30, 60}; // minutes, 0 = never
@@ -253,17 +253,20 @@ void DisplaySettingsScreen::draw(Gfx &g)
     g.background();
     g.titleBar("Display");
     const bool bl = Backlight::available();
-    std::vector<Row> rows(bl ? 4 : 1);
+    std::vector<Row> rows(bl ? 5 : 2);
     rows[0].icon = Icon::Refresh, rows[0].label = "Turn screen 180 deg", rows[0].toggle = display.rotation() == 3;
     rows[0].sub = "touch turns with it (saved)";
+    rows[1].icon = Icon::Gear, rows[1].label = "SPI speed", rows[1].chev = true;
+    rows[1].value = std::to_string(display.spiMhz()) + " MHz";
+    rows[1].sub = display.frameMs() ? "full picture " + std::to_string(display.frameMs()) + " ms; faster = smoother" : "faster = smoother picture";
     if (bl)
     {
-        rows[1].label = "Brightness", rows[1].value = std::to_string(backlight.brightness()) + " %";
-        rows[1].sub = "backlight while on";
+        rows[2].label = "Brightness", rows[2].value = std::to_string(backlight.brightness()) + " %";
+        rows[2].sub = "backlight while on";
         const uint16_t m = backlight.offMinutes();
-        rows[2].label = "Screen off after", rows[2].value = m ? std::to_string(m) + " min" : "never";
-        rows[2].sub = "without touch or joystick; tap to change";
-        rows[3].label = "Screen off now", rows[3].icon = Icon::Power, rows[3].sub = "touch or move the joystick to wake it";
+        rows[3].label = "Screen off after", rows[3].value = m ? std::to_string(m) + " min" : "never";
+        rows[3].sub = "without touch or joystick; tap to change";
+        rows[4].label = "Screen off now", rows[4].icon = Icon::Power, rows[4].sub = "touch or move the joystick to wake it";
     }
     list_.draw(g, DS_ROWS, rows, 25, 38);
     g.hint(bl ? "The waking touch / stick move does nothing else; alarms wake it too"
@@ -277,9 +280,26 @@ void DisplaySettingsScreen::action(uint16_t id)
         turnScreen();
         return;
     }
+    if (id == DS_ROWS + 1)
+    {
+        NumberEditor::Spec s;
+        s.title = "SPI speed";
+        s.what = "clock to the display; kept only if you confirm";
+        s.value = (float)display.spiMhz();
+        s.unit = "MHz";
+        s.min = 4, s.max = 80, s.decimals = 0;
+        s.steps = {1, 4, 10}, s.step = 1;
+        numberEditor.open(s, [](float v) {
+            const int old = display.spiMhz();
+            if ((int)v == old)
+                return;
+            ui.post([old, v] { spiTryScreen.open(old, (int)v); });
+        });
+        return;
+    }
     if (!Backlight::available())
         return;
-    switch (id - DS_ROWS - 1)
+    switch (id - DS_ROWS - 2)
     {
     case 0:
     {
@@ -310,4 +330,76 @@ void DisplaySettingsScreen::action(uint16_t id)
         backlight.sleep();
         break;
     }
+}
+
+// ---------------------------------------------------------------- SPI speed: try it
+
+SpiTryScreen spiTryScreen;
+
+enum
+{
+    ST_BACK = 1,
+    ST_KEEP
+};
+static const uint32_t ST_MS = 5000;
+
+void SpiTryScreen::open(int oldMhz, int newMhz)
+{
+    old_ = oldMhz, new_ = newMhz;
+    display.setSpiMhz(newMhz, false);
+    since_ = millis();
+    ui.push(this);
+}
+
+void SpiTryScreen::tick()
+{
+    if (millis() - since_ >= ST_MS)
+    {
+        display.setSpiMhz(old_, false); // not confirmed: maybe the picture was broken
+        ui.pop();
+        ui.toast("Back to " + std::to_string(old_) + " MHz", th::WARN);
+        ui.redraw();
+    }
+}
+
+void SpiTryScreen::draw(Gfx &g)
+{
+    g.background();
+    g.titleBar("SPI speed", false);
+    char t[64];
+    snprintf(t, sizeof(t), "Now %d MHz (was %d)", new_, old_);
+    g.text(t, 160, 52, Font::Title, th::TEXT, Align::Center);
+    g.text("Is the picture clean? Then Keep.", 160, 80, Font::Body, th::DIM, Align::Center);
+    const uint32_t left = ST_MS - std::min(ST_MS, millis() - since_);
+    snprintf(t, sizeof(t), "back to %d MHz in %u s", old_, (unsigned)((left + 999) / 1000));
+    g.text(t, 160, 104, Font::Body, th::WARN, Align::Center);
+    if (display.frameMs())
+    {
+        snprintf(t, sizeof(t), "full picture: %u ms", (unsigned)display.frameMs());
+        g.text(t, 160, 126, Font::Small, th::DIM, Align::Center);
+    }
+    g.button(ST_BACK, "Back", 20, 150, 130, 56);
+    g.button(ST_KEEP, "Keep", 170, 150, 130, 56, Kind::Primary, Icon::Check);
+}
+
+void SpiTryScreen::action(uint16_t id)
+{
+    if (id == ST_KEEP)
+    {
+        display.setSpiMhz(new_, true);
+        ui.pop();
+        ui.toast("Saved: " + std::to_string(new_) + " MHz", th::OK);
+    }
+    else if (id == ST_BACK)
+    {
+        display.setSpiMhz(old_, false);
+        ui.pop();
+    }
+    ui.redraw();
+}
+
+bool SpiTryScreen::back()
+{
+    display.setSpiMhz(old_, false);
+    return true;
 }

@@ -381,14 +381,14 @@ void JobScreen::draw(Gfx &g)
     snprintf(t, sizeof(t), "%d%%", j.percent);
     g.titleBar(j.name.c_str(), true, t, th::ACCENT);
     const bool paused = j.state == "paused";
-    const bool waiting = j.state == "message";
+    const bool waiting = j.state == "message" || j.state == "locate";
     const char *phase = "RUNNING";
     const char *what = "functions of the job file";
     uint16_t pc = th::ACCENT, pbg = th::ACCENT_BG;
     if (paused || waiting)
     {
         phase = paused ? "PAUSED" : "WAITING";
-        what = paused ? "paused after the current move" : "waiting for Continue";
+        what = paused ? "paused after the current move" : j.state == "locate" ? "finding the board (top camera)" : "waiting for Continue";
         pc = th::WARN, pbg = th::WARN_BG;
     }
     else if (j.phase == "paste")

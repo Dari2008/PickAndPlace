@@ -135,7 +135,7 @@ void Motion::cancelFeederProbe()
 {
     if (!probeTicket_)
         return;
-    octo.call("HALT"); // aborts the PROBE on the board
+    octo.urgent("HALT"); // aborts the PROBE on the board (a plain call would wait behind the PROBE)
     OctoReply r;
     const uint32_t t0 = millis();
     while (!octo.poll(probeTicket_, r) && millis() - t0 < 3000)

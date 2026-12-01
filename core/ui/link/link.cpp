@@ -30,7 +30,7 @@ void Link::end()
 bool Link::connected() const
 {
     const uint32_t rx = lastRx_;
-    return rx != 0 && (millis() - rx < 2000 || longWait_);
+    return rx != 0 && ((int32_t)(millis() - rx) < 2000 || longWait_);
 }
 
 uint32_t Link::defaultTimeout(const std::string &line)
@@ -45,7 +45,7 @@ uint32_t Link::defaultTimeout(const std::string &line)
         return 180000; // a lens calibration takes 9 pictures
     if (starts("RUN") || starts("CHECK") || starts("LS") || starts("FEEDERS") || starts("CAT") || starts("SD"))
         return 30000;
-    if (starts("WAIT"))
+    if (starts("WAIT") || starts("NOZZLE") || starts("TEST")) // a nozzle change, 1 mm/s touch-off
         return 600000;
     return 8000;
 }

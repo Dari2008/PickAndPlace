@@ -13,6 +13,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace vision
 {
@@ -39,7 +40,15 @@ namespace vision
     // Feature next to the image centre of the top camera, offset in machine mm (feature - centre)
     bool findFiducial(float &dx, float &dy, std::string &err);
     bool findPocket(float &dx, float &dy, std::string &err);
-    bool capture(Cam cam, const std::string &dataPath); // JPEG into the data folder ("/captures/x.jpg")
+    bool capture(Cam cam, const std::string &dataPath, bool asShown = false); // asShown: turned / flipped (cam_*_turn ...) // JPEG into the data folder ("/captures/x.jpg")
+    // Board corners in the top camera picture; (camX, camY) = machine point at the picture centre
+    // (head + cam_top_off). Corners in machine mm, kind 0 LL 1 LR 2 UR 3 UL (detect.h)
+    struct BoardCorner
+    {
+        int kind;
+        float x, y;
+    };
+    bool findBoardCorners(float camX, float camY, std::vector<BoardCorner> &out, std::string &err);
     // QR code in the top camera picture (the one nearest the centre); tries a few frames
     bool readQr(std::string &text, std::string &err);
 

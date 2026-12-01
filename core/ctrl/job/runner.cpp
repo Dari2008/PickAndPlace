@@ -6,6 +6,7 @@
 #include "../settings/storage.h"
 #include "../../vision/vision.h"
 #include "../../octo/octopus.h"
+#include "../keepout.h"
 #include "../nozzles.h"
 
 Runner runner;
@@ -173,6 +174,15 @@ bool Runner::parseBoardKey(const char *key, const char *value, uint16_t line)
             fidCount_++;
         }
     }
+    else if (!strcasecmp_P(key, PSTR("coords")))
+    {
+        if (!strcasecmp_P(value, PSTR("absolute")))
+            absolute_ = true;
+        else if (!strcasecmp_P(value, PSTR("relative")))
+            absolute_ = false;
+        else
+            problem(line, PSTR("coords must be relative or absolute"), value);
+    }
     else if (!strcasecmp_P(key, PSTR("offset")))
     {
         const uint8_t n = pap::point(value, v, 2, 3);
@@ -322,6 +332,7 @@ bool Runner::parsePartKey(Part &part, const char *key, char *value, uint16_t lin
 bool Runner::indexFile()
 {
     hasJob_ = hasBoard_ = hasFeeders_ = hasOrigin_ = false;
+    absolute_ = false;
     const char *slash = strrchr(path_, '/');
     strncpy(name_, slash ? slash + 1 : path_, sizeof(name_) - 1);
     name_[sizeof(name_) - 1] = '\0';
@@ -434,6 +445,15 @@ bool Runner::indexFile()
         problem(0, PSTR("missing [job]"));
     if (!hasBoard_)
         problem(0, PSTR("missing [board]"));
+    else if (absolute_)
+    {
+        // machine positions: no origin, nothing to correct
+        if (hasOrigin_)
+            problem(0, PSTR("coords = absolute: origin is not used"));
+        if (fidCount_)
+            problem(0, PSTR("fiducials need coords = relative"));
+        origin_[0] = origin_[1] = 0.0f;
+    }
     else if (!hasOrigin_)
         problem(0, PSTR("[board] needs origin = x, y"));
     if (!hasFeeders_)
@@ -599,6 +619,8 @@ PGM_P Runner::stateName() const
         return PSTR("paused");
     case RUN_MESSAGE:
         return PSTR("message");
+    case RUN_LOCATE:
+        return PSTR("locate");
     case RUN_DONE:
         return PSTR("done");
     case RUN_STOPPED:
@@ -653,6 +675,7 @@ void Runner::printJob(Print &p)
     out::num(p, PSTR("remaining"), remaining);
     out::str(p, PSTR("message"), message_);
     out::str(p, PSTR("error"), error_);
+    out::num(p, PSTR("line"), active() ? curLine_ : 0);
 }
 
 void Runner::printSummary(Print &p)
@@ -670,6 +693,19 @@ void Runner::emit()
     p.print(F("!job"));
     printJob(p);
     p.println();
+}
+
+void Runner::setLine(uint16_t line)
+{
+    if (curLine_ == line)
+        return;
+    curLine_ = line;
+    const uint32_t now = millis();
+    if (now - lineEmitMs_ >= 200)
+    {
+        lineEmitMs_ = now;
+        emit();
+    }
 }
 
 void Runner::setPhase(PGM_P phase)
@@ -794,9 +830,12 @@ void Runner::runJob()
     emit();
 }
 
-// After a skip / stop / failure: the machine stands, a held part is dropped.
+// After a skip / stop / failure: the machine stands, a held part is dropped. At a normal end the last
+// move (the park move of run_after) finishes first.
 void Runner::afterAbort()
 {
+    if (abort_ == ABORT_NONE)
+        sync();
     if (motion.isBusy())
         motion.stop();
     if (!holding_)
@@ -875,6 +914,7 @@ bool Runner::runPart(Part &part)
 {
     if (!runHooks(part.before, &part))
         return false;
+    setLine(part.line);
     if (part.dotCount)
     {
         setPhase(PSTR("paste"));
@@ -902,6 +942,7 @@ bool Runner::runPart(Part &part)
     if (!place(part))
         return false;
     setPhase(PSTR("func"));
+    setLine(part.line);
     return runHooks(part.after, &part);
 }
 
@@ -1009,6 +1050,8 @@ bool Runner::exec(char *line, Part *part, uint8_t depth, bool dry, uint16_t line
         *rest++ = '\0';
     rest = pap::trim(rest);
     const auto is = [cmd](PGM_P name) { return !strcasecmp_P(cmd, name); };
+    if (!dry)
+        setLine(lineNo);
     float v[4];
     uint8_t mask;
     bool on;
@@ -1221,6 +1264,65 @@ bool Runner::exec(char *line, Part *part, uint8_t depth, bool dry, uint16_t line
         emit();
         return abort_ == ABORT_NONE;
     }
+    if (is(PSTR("ORIGIN")))
+    {
+        // Next board of a multi-board job: its lower left corner, earlier corrections are dropped
+        if (!parseAxes(rest, PSTR("XY"), v, mask) || mask != 3)
+            REJECT("ORIGIN needs X.. Y..");
+        if (absolute_)
+            REJECT("ORIGIN needs [board] coords = relative");
+        if (dry)
+            return true;
+        if (!liftToSafe())
+            return false;
+        origin_[0] = v[AX_X];
+        origin_[1] = v[AX_Y];
+        fidValid_ = false;
+        fidRot_ = 0;
+        return true;
+    }
+    if (is(PSTR("FIDUCIALS")))
+    {
+        // Measure this board's fiducials now (board coordinates): "FIDUCIALS 2, 2 ; 60, 40"
+        float pts[PAP_MAX_FIDUCIALS][2];
+        uint8_t n = 0;
+        char *s = rest;
+        while (s && *s)
+        {
+            char *semi = strchr(s, ';');
+            if (semi)
+                *semi = '\0';
+            if (n >= PAP_MAX_FIDUCIALS || pap::point(pap::trim(s), pts[n], 2, 2) != 2)
+                REJECT("FIDUCIALS needs 2 or 3 points x, y ; x, y");
+            n++;
+            s = semi ? semi + 1 : nullptr;
+        }
+        if (n < 2)
+            REJECT("FIDUCIALS needs 2 or 3 points x, y ; x, y");
+        if (absolute_)
+            REJECT("FIDUCIALS needs [board] coords = relative");
+        if (dry)
+            return true;
+        if (!liftToSafe() || !sync())
+            return false;
+        memcpy(fid_, pts, sizeof(pts));
+        fidCount_ = n;
+        fidValid_ = false;
+        fidRot_ = 0;
+        if (!measureFiducials() && settings.visionRequired)
+            return fail(PSTR("fiducials not found"), lineNo_);
+        return abort_ == ABORT_NONE && liftToSafe();
+    }
+    if (is(PSTR("LOCATE_BOARD")))
+    {
+        if (*rest)
+            REJECT("LOCATE_BOARD takes nothing");
+        if (absolute_)
+            REJECT("LOCATE_BOARD needs [board] coords = relative");
+        if (dry)
+            return true;
+        return locateBoard();
+    }
     if (is(PSTR("BEEP")))
     {
         float ms = 100;
@@ -1316,7 +1418,14 @@ bool Runner::moveMachine(float x, float y, float z, float feed)
     if (dz > 0.0005f)
         f = fminf(f, zMax * len / dz);
     if (!motion.moveTo(x, y, z, f))
+    {
+        if (motion.lastError().find("keep-out") != std::string::npos)
+        {
+            visionEvent("keepout", motion.lastError().c_str());
+            return fail(PSTR("move into a keep-out zone"), lineNo_);
+        }
         return fail(PSTR("move rejected"), lineNo_);
+    }
     return true;
 }
 
@@ -1329,13 +1438,13 @@ static float headSign(uint8_t head) { return head == 1 ? 1.0f : -1.0f; }
 // Head 2 (vacuum) reaches further or less far with the nozzle on it (dz from the load cell touch-off)
 static float headReach(uint8_t head)
 {
-    return settings.headReach[head - 1] + (head == 2 ? nozzles.offsetZ() : 0.0f);
+    return settings.reach(head - 1) + (head == 2 ? nozzles.offsetZ() : 0.0f);
 }
 
-float Runner::zForHeight(float h) const
+float Runner::zForHeight(float h, bool pick) const
 {
-    // Higher than its reach: the head can't go above level.
-    return headSign(head_) * fmaxf(0.0f, headReach(head_) - h);
+    // Higher than its reach: the head can't go above level. Then the lowest Z (absolute, as taught).
+    return settings.limitZ(headSign(head_) * fmaxf(0.0f, headReach(head_) - h), head_ == 1 ? 2 : pick ? 1 : 0);
 }
 
 float Runner::heightAt(float z, uint8_t head) const
@@ -1382,9 +1491,18 @@ void Runner::machineToBoard(float *b) const
 // reach that high): Z stays within [-(reach2 - safe), reach1 - safe].
 bool Runner::liftToSafe()
 {
+    // over the bottom camera: sideways back to the way in at the camera Z first, then up
+    if (atCam_)
+    {
+        atCam_ = false;
+        if (settings.camEntrySet() &&
+            !moveMachine(settings.camBottomEntry[0], settings.camBottomEntry[1], motion.getTargetPosition(Z_AXIS), 0))
+            return false;
+    }
     const float safe = thickness_ + offset_[2] + safeH_;
-    const float zMax = fmaxf(0.0f, headReach(1) - safe);
-    const float zMin = -fmaxf(0.0f, headReach(2) - safe);
+    // ... and over the keep-out zones
+    const float zMax = fmaxf(0.0f, headReach(1) - fmaxf(safe, keepout.clearHeight(true)));
+    const float zMin = -fmaxf(0.0f, headReach(2) - fmaxf(safe, keepout.clearHeight(false)));
     const float z = motion.getTargetPosition(Z_AXIS);
     if (z <= zMax + 0.0005f && z >= zMin - 0.0005f)
         return true;
@@ -1415,8 +1533,20 @@ bool Runner::rotateNozzle(float degrees)
 // Nozzle changer: the plan from ../nozzles.h, run with the job's own (abortable) moves
 bool Runner::changeNozzle(int slot)
 {
+    std::string where;
+    if (slot != nozzles.mounted() && !nozzles.positionsSet(slot, where))
+    {
+        visionEvent("nozzle", where.c_str());
+        return fail(PSTR("nozzle change: slot position not set"), lineNo_);
+    }
     if (!liftToSafe() || !sync())
         return false;
+    NozzleCurrent current; // normal Z current again however this ends
+    // Straight up before the way to the rack
+    if (slot != nozzles.mounted() && motion.getTargetPosition(Z_AXIS) < nozzles.travelZ() &&
+        (!moveMachine(motion.getTargetPosition(X_AXIS), motion.getTargetPosition(Y_AXIS), nozzles.travelZ(), 0) || !sync()))
+        return false;
+    KeepoutPass pass(nozzles.rackReach());
     for (const NozzleStep &s : nozzles.plan(slot))
     {
         switch (s.kind)
@@ -1433,11 +1563,31 @@ bool Runner::changeNozzle(int slot)
             if (!waitMs(s.ms))
                 return false;
             break;
+        case NozzleStep::CURRENT:
+        {
+            std::string err;
+            if (!current.set((int)s.ms, err))
+            {
+                visionEvent("nozzle", err.c_str());
+                return fail(PSTR("nozzle change: Z motor current not set"), lineNo_);
+            }
+            break;
+        }
         case NozzleStep::MOUNTED:
             if (octo.simulated())
                 nozzles.simApply(s);
             nozzles.setMounted(s.slot);
             break;
+        case NozzleStep::HOMEZ:
+        {
+            std::string err;
+            if (!nozzles.homeZ(err))
+            {
+                visionEvent("nozzle", err.c_str());
+                return fail(PSTR("nozzle change: Z homing failed"), lineNo_);
+            }
+            break;
+        }
         case NozzleStep::CALIBRATE:
         {
             std::string err;
@@ -1449,6 +1599,17 @@ bool Runner::changeNozzle(int slot)
             char d[64];
             snprintf(d, sizeof(d), "slot=%d dx=%.3f dy=%.3f", s.slot, nozzles.slot(s.slot).dx, nozzles.slot(s.slot).dy);
             visionEvent("nozzle", d);
+            break;
+        }
+        case NozzleStep::ZFLAG:
+        {
+            std::string err;
+            if (!nozzles.pushedOff(s.slot, err))
+            {
+                motion.invalidateTargets();
+                visionEvent("nozzle", err.c_str());
+                return fail(PSTR("nozzle change: nozzle did not come off"), lineNo_);
+            }
             break;
         }
         case NozzleStep::TOUCHOFF:
@@ -1525,8 +1686,9 @@ bool Runner::pick(uint8_t idx)
     const float px = feeder.pockets[pocket - 1].x;
     const float py = feeder.pockets[pocket - 1].y;
     const float feederPos = feeder.feederPos;
-    const float advance = FeederStore::advanceDeg(feeder);
+    const float advance = FeederStore::moveDeg(feeder);
     const bool advanceAfter = pocket >= feeder.pocketCount;
+    partH_ = feeder.partHeight; // set down this much higher
     feeder.next = advanceAfter ? 1 : pocket + 1;
     feeders.save(feeder); // remembered even if the job stops now
 
@@ -1551,7 +1713,7 @@ bool Runner::pick(uint8_t idx)
     cy -= nozzles.offsetY();
     for (uint8_t attempt = 0;; attempt++)
     {
-        if (!travelTo(cx, cy, zForHeight(settings.pickHeight)) || !sync())
+        if (!travelTo(cx, cy, settings.limitZ(settings.pickZ, 1)) || !sync()) // absolute, as taught
             return false;
         mosfets.openValve();
         holding_ = true;
@@ -1590,7 +1752,7 @@ bool Runner::feed(uint8_t idx)
     if (!feeders.load(feederNum_[idx], feeder))
         return fail(PSTR("can't read the feeder file"), lineNo_);
     const float feederPos = feeder.feederPos;
-    const float advance = FeederStore::advanceDeg(feeder);
+    const float advance = FeederStore::moveDeg(feeder);
     feeder.next = 1;
     feeders.save(feeder);
     while (motion.queueSpace() < 2)
@@ -1614,9 +1776,19 @@ bool Runner::place(const Part &part)
     if (settings.visionParts && vision::available(vision::BOTTOM))
     {
         // Nozzle (at 0 deg) above the bottom camera: where does the part hang?
-        if (!liftToSafe() ||
-            !moveMachine(settings.camBottomPos[0], settings.camBottomPos[1], motion.getTargetPosition(Z_AXIS), 0) ||
-            !moveMachine(settings.camBottomPos[0], settings.camBottomPos[1], settings.camBottomPos[2], 0) || !sync())
+        // camera height first (at the way in, or where the head stands), then over the camera: the paste tip
+        // clears the frame. liftToSafe() goes back to the way in before it goes up.
+        float ex = motion.getTargetPosition(X_AXIS), ey = motion.getTargetPosition(Y_AXIS);
+        if (settings.camEntrySet())
+        {
+            ex = settings.camBottomEntry[0], ey = settings.camBottomEntry[1];
+            if (!liftToSafe() || !moveMachine(ex, ey, motion.getTargetPosition(Z_AXIS), 0))
+                return false;
+        }
+        if (!sync() || !moveMachine(ex, ey, settings.camBottomPos[2], 0))
+            return false;
+        atCam_ = true;
+        if (!moveMachine(settings.camBottomPos[0], settings.camBottomPos[1], settings.camBottomPos[2], 0) || !sync())
             return false;
         mosfets.bottomLight(true); // part colour (red: pads / leads stand out)
         const bool waited = waitMs(settings.camSettleMs);
@@ -1654,7 +1826,7 @@ bool Runner::place(const Part &part)
     if (rotation != 0.0f && !rotateNozzle(rotation))
         return false;
     float m[3];
-    boardToMachine(part.at[0], part.at[1], placeH_, m);
+    boardToMachine(part.at[0], part.at[1], placeH_ + partH_, m); // the nozzle tip sits on top of the part
     if (!measured)
     {
         // Not measured: the part hangs at the nozzle tip, which turns with the nozzle around the axis
@@ -1719,6 +1891,56 @@ bool Runner::lookTop(float mx, float my)
         return false;
     mosfets.setLight(true, settings.lightTop / 100.0f);
     return waitMs(settings.camSettleMs);
+}
+
+// LOCATE_BOARD: the operator jogs the top camera over the board corners and photographs them (display:
+// Find the board, or BOARD SHOT / DONE); the board then lies where they are: origin = its lower left corner,
+// turned by its angle. Every board position after this is corrected (like fiducials).
+bool Runner::locateBoard()
+{
+    head_ = 2;
+    if (!liftToSafe() || !sync())
+        return false;
+    setPhase(PSTR("board"));
+    boardLocator.clear();
+    boardFound_ = false;
+    state_ = RUN_LOCATE;
+    emit();
+    Print &p = ports.all;
+    p.print(F("!locate"));
+    p.println();
+    while (!boardFound_ && abort_ == ABORT_NONE)
+        service();
+    if (state_ == RUN_LOCATE)
+        state_ = RUN_RUNNING;
+    motion.invalidateTargets(); // the head was jogged
+    emit();
+    if (abort_ != ABORT_NONE)
+        return false;
+    // nominal board (0, 0) -> measured lower left corner, turned by the measured angle
+    const float nx = origin_[0] + offset_[0], ny = origin_[1] + offset_[1];
+    const float a = board_.angle * 3.14159265f / 180.0f;
+    fidA_[0] = cosf(a);
+    fidA_[1] = -sinf(a);
+    fidA_[2] = sinf(a);
+    fidA_[3] = cosf(a);
+    fidC_[0] = nx, fidC_[1] = ny;
+    fidT_[0] = board_.x - nx, fidT_[1] = board_.y - ny;
+    fidRot_ = board_.angle;
+    fidValid_ = true;
+    char d[112];
+    snprintf(d, sizeof(d), "x=%.3f y=%.3f rot=%.3f w=%.2f h=%.2f err=%.3f", board_.x, board_.y, board_.angle, board_.w, board_.h,
+             board_.err);
+    visionEvent("board", d);
+    return liftToSafe();
+}
+
+void Runner::boardFound(const BoardFit &f)
+{
+    if (state_ != RUN_LOCATE || !f.ok)
+        return;
+    board_ = f;
+    boardFound_ = true;
 }
 
 bool Runner::measureFiducials()

@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 HomeAxesScreen homeAxesScreen;
 SgCalScreen sgCalScreen;
@@ -497,10 +498,22 @@ void FindLengthScreen::action(uint16_t id)
 
 static const TeachPos TEACH_POS[] = {
     {"cam_bottom", "Bottom camera", "nozzle tip centred over the bottom camera"},
+    {"cam_bottom_entry", "Bottom camera: way in", "Z goes down / up here, clear of the frame"},
     {"loadcell", "Load cell pad", "vacuum nozzle over the middle of the pad"},
-    {"nozzle_first", "Nozzle slot 1", "nozzle centred over the first slot"},
-    {"nozzle_last", "Last nozzle slot", "nozzle centred over the last slot"},
     {"reject", "Drop point", "where skipped parts are dropped"},
+    {"test_place", "Test place", "nozzle where Testing > Parts places"},
+    {"worktop_z_nozzle", "Z: worktop, nozzle", "nozzle tip just touches the worktop", "Z NOZZLE"},
+    {"worktop_z_paste", "Z: worktop, paste tip", "paste tip just touches the worktop", "Z PASTE"},
+    {"pick_z", "Z: feeder pickup", "nozzle tip on a part in a feeder", "Z PICK"},
+    {"test_place_z", "Z: test place", "nozzle tip, part on it, at the test place", "Z TEST"},
+    {"nozzle_z_pick", "Z: nozzle push-on", "holder pressed firmly onto a nozzle in its slot", "Z RACK"},
+    {"nozzle_z_drop", "Z: nozzle park", "nozzle sits in its slot", "Z PARK"},
+    {"nozzle_z_off", "Z: nozzle push-off", "holder in the slot where the nozzle comes off", "Z PUSHOFF"},
+    {"nozzle_z_safe", "Z: travel at the rack", "holder and nozzle clear of the rack, free to move", "Z SAFE"},
+    {"cam_bottom_z", "Z: bottom camera", "nozzle tip sharp in the bottom camera", "Z CAMERA"},
+    {"place_min_z", "Lowest Z: placing", "nozzle as low as it may go on the plate", "ZMIN PLACE"},
+    {"pick_min_z", "Lowest Z: feeder pick", "nozzle as low as it may go at a feeder", "ZMIN PICK"},
+    {"paste_min_z", "Lowest Z: paste", "paste tip as low as it may go on the plate", "ZMIN PASTE"},
 };
 static const size_t N_TEACH = sizeof(TEACH_POS) / sizeof(TEACH_POS[0]);
 
@@ -515,6 +528,15 @@ enum
 
 static std::string posText(const TeachPos &p)
 {
+    if (p.zcmd)
+    {
+        float h = (float)atof(machine.setting(p.key, "-50").c_str());
+        if (p.limit() && h <= -49.9f)
+            return "off";
+        char t[24];
+        snprintf(t, sizeof(t), "%.2f mm", (double)h);
+        return t;
+    }
     const std::string x = machine.setting((std::string(p.key) + "_x").c_str(), "-");
     const std::string y = machine.setting((std::string(p.key) + "_y").c_str(), "-");
     return x + " / " + y;
@@ -531,7 +553,6 @@ void PositionsScreen::draw(Gfx &g)
         rows[i].sub = TEACH_POS[i].what, rows[i].chev = true;
     }
     list_.draw(g, PS_ROWS, rows, 25, 35);
-    g.hint("pick one, jog there with the joystick, save");
 }
 
 void PositionsScreen::action(uint16_t id)
@@ -555,8 +576,12 @@ void TeachPosScreen::draw(Gfx &g)
     g.card(16, 32, 288, 72);
     g.text(g.fit(pos_.what, Font::Small, 270), 28, 46, Font::Small, th::DIM);
     char t[64];
-    snprintf(t, sizeof(t), "head  X %.2f   Y %.2f", (double)st.x, (double)st.y);
-    g.text(t, 28, 74, Font::Title, th::ACCENT);
+    // only what this position stores: Z alone, or X / Y alone
+    if (pos_.zcmd)
+        snprintf(t, sizeof(t), "Z %.2f", (double)st.z);
+    else
+        snprintf(t, sizeof(t), "X %.2f  Y %.2f", (double)st.x, (double)st.y);
+    g.text(g.fit(t, Font::Title, 270), 28, 74, Font::Title, th::ACCENT);
     g.text(("saved  " + posText(pos_)).c_str(), 28, 96, Font::Small, th::DIM);
     if (!st.homed)
     {
@@ -566,11 +591,19 @@ void TeachPosScreen::draw(Gfx &g)
         g.hint("then jog there with the joystick");
         return;
     }
+    if (pos_.zcmd)
+    {
+        if (pos_.limit())
+            g.button(TP_GO, "No limit", 16, 120, 140, 44);
+        g.button(TP_SAVE, "Save here", pos_.limit() ? 164 : 16, 120, pos_.limit() ? 140 : 288, 44, Kind::Primary, Icon::Check);
+        g.hint("stick pressed: Z · Save here stores only Z");
+        return;
+    }
     g.button(TP_GO, "Go to saved", 16, 120, 140, 44, Kind::Normal, Icon::Move);
     g.button(TP_SAVE, "Save here", 164, 120, 140, 44, Kind::Primary, Icon::Check);
     if (std::string(pos_.key) == "cam_bottom")
         g.button(TP_LIVE, "Live bottom camera", 16, 172, 288, 40, Kind::Normal, Icon::Sensor);
-    g.hint("joystick: move the head  ·  Save here stores X / Y");
+    g.hint("stick: X / Y · Save here stores only X / Y");
 }
 
 void TeachPosScreen::action(uint16_t id)
@@ -597,6 +630,11 @@ void TeachPosScreen::action(uint16_t id)
         break;
     case TP_GO:
     {
+        if (pos_.zcmd)
+        {
+            ui.send(std::string("CAL ") + pos_.zcmd + " OFF", [](const Reply &) { machine.refreshSettings(); });
+            break;
+        }
         const float x = (float)atof(machine.setting(kx.c_str(), "-1").c_str());
         const float y = (float)atof(machine.setting(ky.c_str(), "-1").c_str());
         if (x < 0 || y < 0)
@@ -609,14 +647,38 @@ void TeachPosScreen::action(uint16_t id)
         break;
     }
     case TP_SAVE:
-        snprintf(line, sizeof(line), "SET %s %.3f", kx.c_str(), (double)st.x);
-        ui.send(line, nullptr);
-        snprintf(line, sizeof(line), "SET %s %.3f", ky.c_str(), (double)st.y);
-        ui.send(line, [this](const Reply &r) {
+        if (pos_.zcmd)
+        {
+            busy_ = true;
+            ui.send(std::string("CAL ") + pos_.zcmd, [this](const Reply &r) {
+                busy_ = false;
+                machine.refreshSettings();
+                if (r.ok && !r.records.empty())
+                {
+                    // the Z the Pi read after the motor stopped: what was really stored
+                    char t[64];
+                    snprintf(t, sizeof(t), "saved: Z %.2f", r.records[0].num("z"));
+                    ui.toast(t, th::OK);
+                }
+            });
+            ui.redraw();
+            break;
+        }
+        // The Pi waits until the joystick has stopped and takes the position from the motor board
+        // (the display's last status may be a moment old)
+        (void)st;
+        busy_ = true;
+        ui.send("CAL XY " + std::string(pos_.key), [this](const Reply &r) {
+            busy_ = false;
             machine.refreshSettings();
-            if (r.ok)
-                ui.toast(std::string(pos_.label) + " saved", th::OK);
+            if (r.ok && !r.records.empty())
+            {
+                char t[64];
+                snprintf(t, sizeof(t), "saved: X %.2f  Y %.2f", r.records[0].num("x"), r.records[0].num("y"));
+                ui.toast(t, th::OK);
+            }
         });
+        ui.redraw();
         break;
     }
 }
@@ -639,28 +701,6 @@ static const char *const HO_WHAT[] = {
     "paste tip over it (hold stick: Z), then Paste tip",
     "top camera above the lens: Find - or centre + By eye",
     "paste tip and top camera saved relative to the nozzle"};
-
-void HeadOffsetsScreen::tick()
-{
-    const bool z = input.buttonDown();
-    if (z && fabsf(input.stick().y) >= 0.01f)
-        zJogged_ = true;
-    stickJog(z ? 2 : -1);
-}
-
-bool HeadOffsetsScreen::press()
-{
-    const bool used = zJogged_;
-    zJogged_ = false;
-    return used;
-}
-
-bool HeadOffsetsScreen::hold()
-{
-    const bool used = zJogged_ || fabsf(input.stick().y) >= 0.01f;
-    zJogged_ = false; // no press follows a hold
-    return used;
-}
 
 void HeadOffsetsScreen::draw(Gfx &g)
 {

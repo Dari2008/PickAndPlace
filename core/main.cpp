@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "api/tcp_server.h"
+#include "ctrl/keepout.h"
 #include "ctrl/feeder_scan.h"
 #include "ctrl/nozzles.h"
 #include "ctrl/job/runner.h"
@@ -178,6 +179,7 @@ int main(int argc, char **argv)
     machineStore::load();
     feeders.scan();
     nozzles.load();
+    keepout.load();
 
     octo.start(octoDev);
     // SGTEST live values (!sg) from the board to the display and the website, as one write per

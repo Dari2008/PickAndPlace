@@ -17,7 +17,9 @@
 // ---- home ----------------------------------------------------------------------
 
 // Proportional joystick jog (screens_pi.cpp): axis -1 = X + Y, 2 = Z, 3 = E1, 4 = E0 (stick up / down)
-void stickJog(int axis);
+void stickJog(int axis, bool stop = false);
+// X / Y, with the stick button held down Z (no press / hold from that button press)
+void stickJogXYZ();
 
 class BootScreen : public Screen
 {
@@ -186,8 +188,8 @@ public:
         return 1;
     }
 
-    // Joystick: X / Y (or the chosen axis Z / E1 up / down) at a speed set by the deflection
-    void tick() override { stickJog(axis_ <= 1 ? -1 : axis_); }
+    // Joystick: X / Y, button held Z (or the chosen axis Z / E1 up / down) at a speed set by the deflection
+    void tick() override { axis_ <= 1 ? stickJogXYZ() : stickJog(axis_); }
     bool usesStick() const override { return true; }
 
 private:
@@ -209,11 +211,11 @@ public:
     uint16_t defaultFocus() const override { return 1; }
     uint8_t liveRects(Rect *r) const override
     {
-        r[0] = {0, 30, 320, 52}; // positions
+        r[0] = {0, 30, 320, 72}; // positions
         return 1;
     }
 
-    void tick() override { stickJog(e1_ ? 3 : axis_ <= 1 ? -1 : axis_); }
+    void tick() override { e1_ ? stickJog(3) : stickJogXYZ(); }
     bool usesStick() const override { return true; }
 
 private:
@@ -257,6 +259,7 @@ public:
 
 private:
     FeederInfo f_;
+    std::string typeName_; // shown name of f_.type
     bool loaded_ = false;
     ListView list_;
 };
@@ -288,16 +291,20 @@ private:
 class ScanScreen : public Screen
 {
 public:
-    void start();
+    void start(bool ask = false); // ask: no QR codes, the operator says which feeder each one is
     void draw(Gfx &g) override;
     void action(uint16_t id) override;
     bool back() override;
     void drag(int dy) override { list_.dragBy(dy); }
 
 private:
+    void drawAsk(Gfx &g, const ScanInfo &sc);
     bool started_ = false;
+    bool ask_ = false;
     uint32_t startedAt_ = 0;
-    ListView list_;
+    size_t seenFound_ = 0;   // new feeders made by the scan: reload the feeder list
+    float answeredPos_ = -1; // asking: answer sent for the feeder at this E1, waiting for the next event
+    ListView list_, askList_;
 };
 
 // ---- outputs and testing -------------------------------------------------------
@@ -327,6 +334,195 @@ public:
 
 private:
     ListView list_;
+};
+
+// Calibration -> Keep-out zones (screens_keepout.cpp)
+class KeepoutScreen : public Screen
+{
+public:
+    void enter() override;
+    void resume() override { load(); }
+    void draw(Gfx &g) override;
+    void action(uint16_t id) override;
+    void drag(int dy) override { list_.dragBy(dy); }
+
+private:
+    void load();
+    std::vector<Record> zones_;
+    ListView list_;
+};
+
+class KeepoutZoneScreen : public Screen
+{
+public:
+    void open(const Record &zone);
+    void draw(Gfx &g) override;
+    void action(uint16_t id) override;
+    void tick() override { stickJogXYZ(); }
+    bool usesStick() const override { return true; }
+    uint8_t liveRects(Rect *r) const override
+    {
+        r[0] = {0, 26, 320, 28}; // head position
+        return 1;
+    }
+
+private:
+    void send(const std::string &what);
+    void type(const char *key, const char *title);
+    Record z_;
+    bool paste_ = false; // corners are taken with the paste tip
+};
+
+// Job waiting in LOCATE_BOARD: photograph the board corners with the top camera (screens_board.cpp)
+class BoardScreen : public Screen
+{
+public:
+    void enter() override;
+    void leave() override;
+    void draw(Gfx &g) override;
+    void action(uint16_t id) override;
+    bool back() override;
+    void tick() override { stickJogXYZ(); }
+    bool usesStick() const override { return true; }
+    uint8_t animRects(Rect *r) const override
+    {
+        r[0] = {0, 25, 210, 158}; // the picture
+        return 1;
+    }
+    uint16_t animMs() const override { return 120; }
+    // Testing -> Check PCB position: the same, without a job (shows the result, nothing is used)
+    void openTest();
+    bool testing() const { return test_; }
+    void jobTakesOver() { test_ = false; } // a job reached LOCATE_BOARD while the test was open
+
+private:
+    void read(const Reply &r);
+    void shot();
+    void finish();
+    bool test_ = false;
+    int have_ = 0; // corners known, bit 0 = lower left
+    bool busy_ = false;
+    std::string line_[2];
+    std::vector<uint16_t> px_;
+};
+
+// Testing -> Move with Z current: X / Y / Z jog, Z motor current only while this screen is open (screens_move.cpp)
+class ZCurrentScreen : public Screen
+{
+public:
+    void enter() override;
+    void leave() override;
+    void draw(Gfx &g) override;
+    void action(uint16_t id) override;
+    void tick() override;
+    bool usesStick() const override { return true; }
+    uint8_t liveRects(Rect *r) const override
+    {
+        r[0] = {0, 30, 320, 44}; // positions
+        return 1;
+    }
+
+private:
+    int normal() const; // tmc_cur_z
+    int wanted() const { return mA_ ? mA_ : normal(); }
+    void set(int mA);
+    void apply();
+    bool active() const { return mA_ || spread_; } // something differs from normal: BOOST is sent
+    int mA_ = 0;           // 0 = tmc_cur_z
+    bool spread_ = false;  // SpreadCycle instead of StealthChop while the screen is open
+    bool changed_ = false; // not at the motor yet
+    bool waiting_ = false, told_ = false;
+    uint32_t last_ = 0;
+    int step_ = 1;
+};
+
+// Testing -> Actions: homing, touch-off, nozzle changes, parts, one at a time (screens_actions.cpp)
+class ActionsScreen : public Screen
+{
+public:
+    void enter() override { list_.reset(); }
+    void draw(Gfx &g) override;
+    void action(uint16_t id) override;
+    bool back() override;
+    void drag(int dy) override { list_.dragBy(dy); }
+    uint8_t animRects(Rect *r) const override
+    {
+        if (busy_.empty())
+            return 0;
+        r[0] = {0, 94, 320, 30}; // the force while touching off
+        return 1;
+    }
+    uint16_t animMs() const override { return 100; }
+
+private:
+    void run(const std::string &cmd, const std::string &what);
+    std::string busy_; // what runs now
+    ListView list_;
+};
+
+class NozzleTestScreen : public Screen
+{
+public:
+    void enter() override;
+    void draw(Gfx &g) override;
+    void action(uint16_t id) override;
+    bool back() override;
+    void tick() override;
+    void drag(int dy) override { list_.dragBy(dy); }
+    uint8_t animRects(Rect *r) const override
+    {
+        if (busy_.empty())
+            return 0;
+        r[0] = {0, 28, 320, 100}; // putting back / picking up, step
+        return 1;
+    }
+    uint16_t animMs() const override { return 150; }
+
+private:
+    struct Slot
+    {
+        int num;
+        std::string name;
+        int present; // -1 unknown
+        bool mounted;
+    };
+    void poll();
+    void run(const std::string &cmd, const std::string &what);
+    std::string options() const;
+    std::vector<Slot> slots_;
+    int mounted_ = 0;
+    bool cam_ = true, touch_ = true, waiting_ = false;
+    uint32_t lastPoll_ = 0;
+    std::string busy_;
+    ListView list_;
+};
+
+class PartTestScreen : public Screen
+{
+public:
+    void enter() override;
+    void leave() override;
+    void draw(Gfx &g) override;
+    void action(uint16_t id) override;
+    bool back() override;
+    uint8_t animRects(Rect *r) const override
+    {
+        r[0] = {0, 25, 210, 150}; // the picture
+        return 1;
+    }
+    uint16_t animMs() const override { return 120; }
+    uint8_t liveRects(Rect *r) const override
+    {
+        r[0] = {210, 25, 110, 154}; // vacuum button
+        return 1;
+    }
+
+private:
+    void run(const std::string &cmd, const std::string &what);
+    void show(const Record &r);
+    int feeder_ = 0; // index into the list
+    std::string busy_, result_[2];
+    std::vector<uint16_t> px_;
 };
 
 // Testing -> Homing: home one axis at a time (HOME X / Y / Z / E1) to see how each one behaves
@@ -403,6 +599,8 @@ struct TeachPos
     const char *key;   // settings prefix: <key>_x / <key>_y
     const char *label;
     const char *what;  // what has to be where
+    const char *zcmd = nullptr; // a height instead of X / Y: CAL <zcmd>, key = the setting
+    bool limit() const { return zcmd && zcmd[1] == 'M'; } // ZMIN ...: can be switched off
 };
 class PositionsScreen : public Screen
 {
@@ -427,7 +625,7 @@ public:
         r[0] = {16, 72, 288, 30}; // head position
         return 1;
     }
-    void tick() override { stickJog(-1); }
+    void tick() override { stickJogXYZ(); }
     bool usesStick() const override { return true; }
 
 private:
@@ -446,7 +644,7 @@ class HeadOffsetsScreen : public Screen
 public:
     void enter() override
     {
-        step_ = 0, busy_ = false, zJogged_ = false, result_.clear();
+        step_ = 0, busy_ = false, result_.clear();
         // INFO opens the cameras with the current settings (they open only when something asks for them)
         ui.send("CAM bottom INFO", nullptr, false);
         ui.send("CAM top INFO", nullptr, false);
@@ -455,9 +653,7 @@ public:
     void leave() override { cameraLights(-1); }
     void draw(Gfx &g) override;
     void action(uint16_t id) override;
-    void tick() override;
-    bool press() override;
-    bool hold() override;
+    void tick() override { stickJogXYZ(); }
     bool usesStick() const override { return true; }
     uint8_t animRects(Rect *r) const override
     {
@@ -475,7 +671,7 @@ public:
 private:
     void save(const char *cmd, int nextStep);
     int step_ = 0; // 0 nozzle, 1 paste tip, 2 camera, 3 done
-    bool busy_ = false, zJogged_ = false;
+    bool busy_ = false;
     std::string result_;
     bool camRef_ = false;
     std::vector<uint16_t> px_;
@@ -487,7 +683,8 @@ class SensorsScreen : public Screen
 public:
     void enter() override
     {
-        lastPoll_ = 0;
+        lastPoll_ = lastFast_ = 0;
+        waiting_ = 0, fastWaiting_ = false;
         list_.reset();
     }
     void draw(Gfx &g) override;
@@ -498,12 +695,13 @@ public:
         r[0] = {0, 25, 320, 215}; // the list (polled)
         return 1;
     }
-    uint16_t animMs() const override { return 250; }
+    uint16_t animMs() const override { return 80; }
 
 private:
-    uint32_t lastPoll_ = 0;
+    uint32_t lastPoll_ = 0, lastFast_ = 0;
     int waiting_ = 0;
-    Record sensors_, vacuum_, joy_;
+    bool fastWaiting_ = false;
+    Record sensors_, vacuum_, joy_, loadcell_;
     std::vector<Record> nozzles_;
     ListView list_;
 };
@@ -561,6 +759,28 @@ public:
 
 private:
     ListView list_;
+};
+
+// Settings -> Display -> SPI speed: the new clock right away; Keep saves it, else back after 5 s
+class SpiTryScreen : public Screen
+{
+public:
+    void open(int oldMhz, int newMhz);
+    void draw(Gfx &g) override;
+    void action(uint16_t id) override;
+    void tick() override;
+    bool back() override;
+    uint16_t defaultFocus() const override { return 2; } // Keep
+    uint8_t animRects(Rect *r) const override
+    {
+        r[0] = {0, 90, 320, 50}; // countdown
+        return 1;
+    }
+    uint16_t animMs() const override { return 250; }
+
+private:
+    int old_ = 20, new_ = 20;
+    uint32_t since_ = 0;
 };
 
 // Shows where the finger is (calibrated point, raw values, pressure).
@@ -701,6 +921,14 @@ extern PocketScreen pocketScreen;
 extern ScanScreen scanScreen;
 extern PumpScreen pumpScreen;
 extern TestingScreen testingScreen;
+extern ActionsScreen actionsScreen;
+extern ZCurrentScreen zCurrentScreen;
+extern BoardScreen boardScreen;
+extern SpiTryScreen spiTryScreen;
+extern KeepoutScreen keepoutScreen;
+extern KeepoutZoneScreen keepoutZoneScreen;
+extern NozzleTestScreen nozzleTestScreen;
+extern PartTestScreen partTestScreen;
 extern SensorsScreen sensorsScreen;
 extern MotorTestScreen motorTestScreen;
 extern HomeAxesScreen homeAxesScreen;

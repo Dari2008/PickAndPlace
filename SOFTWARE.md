@@ -138,12 +138,35 @@ sensor, the StallGuard stall signals of X, Y and the gantry (sensorless homing, 
 - **Finding feeders:** auto detect (display Feeders → Auto detect, website Feeders, `SCAN`) drives the feeder
   gantry (E1) along the rail. Each feeder's sensor (DIAG4) triggers at the centre of its pickup area: that E1
   position is the feeder's `pos`. Then the head moves the top camera over the feeder's **QR code** and reads it.
+- **Feeder types, pockets from the dot:** a feeder file can name its design (`type = ws2812`, list: `FEEDER TYPES`,
+  `ftype id= name= pitch= window= fit=`; table in `core/ctrl/settings/feeder_types.cpp`). `FEEDER DOT <n> HERE`
+  (the nozzle on the feeder's front dot) stores `dot = x, y` and calculates the pockets: every pocket completely
+  inside the opening, counted from its back edge (the end at the upright; listed front first), `teeth` = pockets x the type's teeth per pocket, `next` = 1. Feeder coordinates
+  (CAD: X from the front tip back, Y across) to machine: `feeder_mirror` flips Y, `feeder_turn` turns (defaults
+  0 / on, from the main assembly and the taught camera / load cell). WS2812 LED strip: 8 mm pitch, pockets 5.6 mm,
+  opening X 40..70 -> 4 parts from the back (X 67.2 / 59.2 / 51.2 / 43.2), 2 holes per part, dot X 4 / Y 16.25,
+  pocket line Y 7.25.
+- **Without QR codes:** `SCAN ASK` (display Feeders → Find feeders, ask each; website *Find feeders, ask each*).
+  At every sensor hit E1 waits (`!scan state=asking pos= near=`) for `SCAN USE <n>` (feeder n gets this `pos`),
+  `SCAN NEW` (new feeder here) or `SCAN SKIP`. `near` = the feeder taught within 15 mm, or 0. Once every feeder has
+  a position: `!scan state=all_found`, answer `SCAN CONTINUE` or `SCAN STOP`.
+- **Search speed:** E1 runs at `feeder_scan_fast` to the next sensor, backs off `feeder_scan_back` mm and finds the
+  edge again at `feeder_scan_slow` (the exact position). The scan runs away from the gantry's home end
+  (`e1_home_dir`). Homing and the probes are polled, so Stop always answers.
+- **Feeder sensor polarity:** `SENSORS` must show `feeder=0` with nothing pressed; else `SET in_invert_4 1`.
 - **QR text:** `F07;name=100n 0402;part=C1525;teeth=2` (the first field is the feeder ID; the rest optional).
 - **Where the codes are:** jog the top camera onto one feeder's code, then website Feeders → feeder → *Teach QR
   position* (`FEEDER QR TEACH <n>`). For a rail along X that's all (`feeder_qr_dx` = 1); otherwise set
   `feeder_qr_dx` / `_dy`. X / Y must be homed for the scan (the head carries the camera).
-- **Advance:** the feed wheel has `feeder_wheel_teeth` = 20 teeth; set each feeder's *teeth per advance*
-  (2 teeth = 36°). The old degree value still works when teeth = 0.
+- **Advance:** set each feeder's *sprocket holes per advance* (`teeth`; one tooth of the feed wheel = one hole =
+  4 mm). The feed wheel has `feeder_wheel_teeth` = 20 teeth, so 2 holes = 36° of the wheel. `steps_e0` is per degree of
+  the feed wheel, not of the motor: the gears between them (motor 17T -> 12T|18T -> 15T -> 20T -> 24T idler -> 40T)
+  turn the wheel 0.6375° per motor degree, so the default is 200 x 16 / 360 x 1.569 = 13.94 (until 30 Nov 2026 it was
+  8.89, per motor degree: the tape moved only 0.64 of the set holes). The old degree value still works when teeth = 0.
+  `feeder_extra_deg` (Settings → Feeders → Advance extra, default 1° at the motor) is added to every advance and
+  reverse: the slack of the five gear meshes (user, 30 Nov 2026: one hole = 28.235° at the motor, plus 1°).
+  `part_height` (mm, default 0): a job sets parts from this feeder down this much higher (board + `place_height` +
+  part height); the part test ignores it.
 
 ## Camera lights
 
@@ -161,7 +184,7 @@ sensor, the StallGuard stall signals of X, Y and the gantry (sensorless homing, 
 
 ## Fans
 
-- Head camera fan: Octopus FAN2, always on at `cam_fan` % (default 50, Settings → Vacuum & outputs).
+- Head light 2: Octopus FAN2 (was the head camera fan), on and off with the top camera light, same brightness; status `cam_fan=` shows it.
 - Housing fan (control box rear wall): FAN3, always on at `box_fan` % (default 100).
 - Pi housing fan (30 mm, 12 V, in `../models/pi-housing`): FAN4 with its voltage jumper on 12 V, always on at
   `pi_fan` % (default 100).
@@ -174,7 +197,8 @@ A rack of push-on nozzles (`nozzle_count` slots, max 8). Each slot has a sensor;
 TFT header (pin 2, plus GND pin 4 and 5 V pin 5). Set it up on the display (Menu → Nozzles) or the website (Nozzles):
 
 1. Teach slot 1 and the last slot (jog the nozzle holder over them); the slots between are spaced evenly.
-2. Push-on height (`nozzle_z_pick`) and park height (`nozzle_z_drop`): seesaw Z, negative = nozzle side down.
+2. Push-on height (`nozzle_z_pick`), park height (`nozzle_z_drop`) and push-off height (`nozzle_z_off`): seesaw Z,
+   negative = nozzle side down. At the push-off height the seesaw flag (DIAG2) must be clear (`nozzle_off_check`).
    If the slots need the nozzle slid in / out sideways, set `nozzle_slide_x` / `_y`.
 3. Name the nozzles (`CN040`, …) and set a tip offset only if a nozzle is off-centre (default 0 / 0).
 4. Sensor order: Calibration → Nozzle sensor order on the display, or Calibrate → Nozzle rack on the website. Trigger
@@ -184,9 +208,15 @@ TFT header (pin 2, plus GND pin 4 and 5 V pin 5). Set it up on the display (Menu
 5. Calibrate the bottom camera first (Calibration order below): after every pick-up the head goes over the
    bottom camera, finds the nozzle tip and stores its offset (`nozzle_calibrate` = 1).
 
-Changing: put the mounted nozzle back into its slot (lower to the park height, lift: the slot keeps it, its
-sensor must see it), then pick the new one up (sensor must see it first; lower to the push-on height, lift:
-the slot must be empty). A check waits up to 1 s for the sensor byte to catch up. Any check that fails stops with
+Changing, Z at `nozzle_speed_z`, X / Y in and out at `nozzle_speed`, raised Z current / full steps / SpreadCycle only
+while pushing:
+
+- Put back: front of the slot at travel height, down to park height, into the slot, raised current, up to the
+  push-off height (the slot keeps the nozzle), normal current, seesaw flag must be clear (still seen: the nozzle stuck and Z
+  lost steps: it stops), out to the front, home Z, travel height. The slot sensor must see the nozzle.
+- Pick up (sensor must see it first): front of the slot at travel height, in over the slot, down to the push-off
+  height, raised current, down to the push-on height, up to park height, normal current, out to the front, home Z,
+  travel height. The slot must be empty. A check waits up to 1 s for the sensor byte to catch up. Any check that fails stops with
 an error, and so does a silent tool changer board. Jobs: `nozzle = CN040` in `[job]` or per
 `[part]`; the machine changes before a pick when the part needs another nozzle, and adds that nozzle's tip
 offset to the pick and place positions.
@@ -200,11 +230,15 @@ the tip presses the pad (`PROBE z=`), so the stop does not wait for the Pi.
 1. Settings → Load cell: `loadcell` on, `loadcell_x` / `_y` = machine position with the vacuum nozzle over the
    pad, `loadcell_height` = pad surface above the bed (same zero as the board surface).
 2. Calibrate the force once: Console `LOADCELL TARE`, put a known weight on the pad, `LOADCELL CAL 100`
-   (grams). Only the trigger force depends on it (`lc_trigger`, 30 g).
-3. Nozzles → *Touch off on the load cell* (`NOZZLE TOUCH`): measures the nozzle on the head. Without a nozzle
-   changer it sets `head2_reach`; with one it stores that nozzle's `dz` (tip height compared to `head2_reach`).
+   (grams). Only the trigger force depends on it (`lc_trigger_nozzle`, `lc_trigger_paste`, 30 g).
+3. Nozzles → *Touch off on the load cell* (`NOZZLE TOUCH`): measures the nozzle on the head and sets
+   `worktop_z_nozzle` (the seesaw Z where the tip touches the worktop, for every nozzle; no per-nozzle dz).
 4. `nozzle_touchoff` = 1 (default): every nozzle change ends with a touch-off, after the bottom camera has
-   centred the tip. Jobs use `head2_reach + dz` for every pick and place height.
+   centred the tip.
+
+All taught Z positions are absolute seesaw Z, stored as taught (`worktop_z_*`, `pick_z`, `test_place_z`,
+`nozzle_z_*`, `cam_bottom_z`, `*_min_z`). Only job placing calculates from the worktop: board thickness,
+`place_height` and the feeder's part height on top of `worktop_z_nozzle`.
 
 ## New settings (`GET` / `SET`, website → Settings)
 
@@ -221,7 +255,7 @@ the tip presses the pad (`PROBE z=`), so the stop does not wait for the Pi.
 | `joy_x_min/_center/_max`, `joy_y_*` | 0 / 13200 / 26400 | joystick calibration (raw ADS1115) |
 | `joy_deadzone`, `joy_invert_x/_y`, `joy_swap`, `joy_jog_speed`, `joy_hold_ms` | 8, 0, 0, 50, 800 | joystick behaviour |
 | `vision_parts`, `vision_fiducials`, `vision_pockets`, `vision_place_check`, `vision_required` | 1, 0, 0, 0, 0 | what the cameras do in a job |
-| `nozzle_count`, `nozzle_first_x/_y`, `nozzle_last_x/_y`, `nozzle_z_pick`, `nozzle_z_drop`, `nozzle_z_safe`, `nozzle_slide_x/_y`, `nozzle_speed`, `nozzle_wait_ms`, `nozzle_sensor_invert`, `nozzle_check` | 5, 0…, -8, -8, 0, 0, 5, 200, 0, 1 | nozzle changer (above, protocol.md) |
+| `nozzle_count`, `nozzle_y`, `nozzle_x_1` … `_8`, `nozzle_z_pick`, `nozzle_z_drop`, `nozzle_z_off`, `nozzle_z_safe`, `nozzle_slide_x/_y`, `nozzle_speed`, `nozzle_speed_z`, `nozzle_off_check`, `nozzle_wait_ms`, `nozzle_sensor_invert`, `nozzle_check` | 5, 0…, -8, -8, 0, 0, 5, 200, 0, 1 | nozzle changer (above, protocol.md) |
 | `loadcell`, `loadcell_x/_y`, `loadcell_height`, `loadcell_speed`, `loadcell_slow`, `loadcell_backoff`, `loadcell_depth`, `nozzle_touchoff` | 0, 0, 0, 3, 0.3, 0.5, 4, 1 | load cell touch-off (above) |
 
 Motion settings (`steps_x`, `tmc_cur_x`, …) are forwarded to the Octopus and stored in `~/pap-data/machine.txt`;

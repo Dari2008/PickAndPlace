@@ -109,31 +109,6 @@ std::vector<std::string> SetupScreen::row(int r) const
     }
 }
 
-// Stick: X / Y; with the stick button held down: Z (stick up / down)
-void SetupScreen::tick()
-{
-    const bool z = input.buttonDown();
-    if (z && fabsf(input.stick().y) >= 0.01f)
-        zJogged_ = true;
-    stickJog(z ? 2 : -1);
-}
-
-// Button released after moving Z: no click on the focused button
-bool SetupScreen::press()
-{
-    const bool used = zJogged_;
-    zJogged_ = false;
-    return used;
-}
-
-// Held to move Z (stick already out): no "back"
-bool SetupScreen::hold()
-{
-    const bool used = zJogged_ || fabsf(input.stick().y) >= 0.01f;
-    zJogged_ = false; // no press follows a hold
-    return used;
-}
-
 std::string SetupScreen::liveLine() const
 {
     char t[80];
@@ -145,7 +120,7 @@ std::string SetupScreen::liveLine() const
                  machine.setting((std::string("steps_") + AXES[axis_]).c_str(), "-").c_str());
         return t;
     case 5:
-        snprintf(t, sizeof(t), "Z %.2f · paste reach %s", (double)s.z, machine.setting("head1_reach", "-").c_str());
+        snprintf(t, sizeof(t), "Z %.2f · paste worktop %s", (double)s.z, machine.setting("worktop_z_paste", "-").c_str());
         return t;
     case 6:
     case 8:
@@ -294,8 +269,7 @@ void SetupScreen::action(uint16_t id)
                 ui.toast("Z must be above 0. Paste down at Z<0? Set invert_z 1", th::BAD);
                 break;
             }
-            snprintf(line, sizeof(line), "SET head1_reach %.3f", (double)z);
-            ui.send(line, [](const Reply &r) {
+            ui.send("CAL Z PASTE", [](const Reply &r) {
                 machine.refreshSettings();
                 if (r.ok)
                     ui.toast("Saved");

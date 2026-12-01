@@ -1,5 +1,7 @@
 // Nozzle rack (Pi): slots with name / sensor / on the head; change, rename, tip offset, teach the rack
 #include "screens.h"
+#include "../../octo/octopus.h"
+#include <cmath>
 
 NozzlesScreen nozzlesScreen;
 
@@ -60,7 +62,14 @@ void NozzlesScreen::draw(Gfx &g)
     for (auto &s : slots_)
         if (s.mounted)
             on = s.name.empty() ? "slot " + std::to_string(s.num) : s.name;
-    const std::string right = busy_ ? std::string("changing ...") : "on head: " + on;
+    std::string right = busy_ ? std::string("changing ...") : "on head: " + on;
+    const OctoStatus os = octo.status();
+    if (touching_ && os.loadOk)
+    {
+        char t[32];
+        snprintf(t, sizeof(t), "touching: %.1f g", (double)os.load);
+        right = t;
+    }
     g.titleBar("Nozzles", true, right.c_str(), busy_ ? th::ACCENT : th::DIM);
     std::vector<Row> rows;
     for (auto &s : slots_)
@@ -76,12 +85,6 @@ void NozzlesScreen::draw(Gfx &g)
             snprintf(t, sizeof(t), " · offset %.2f / %.2f", s.dx, s.dy);
             r.sub += t;
         }
-        if (s.dz != 0)
-        {
-            char t[32];
-            snprintf(t, sizeof(t), " · height %+.2f", s.dz);
-            r.sub += t;
-        }
         if (s.mounted)
             r.pill = "ON HEAD";
         r.chev = true;
@@ -94,32 +97,64 @@ void NozzlesScreen::draw(Gfx &g)
         r.sub = "set the number of slots: Settings, nozzle_count";
         rows.push_back(r);
     }
-    Row put, touchRow, first, last, heights;
+    Row put, touchRow, rackY, push, park, pushOff, travel, heights, invert, front;
     put.icon = Icon::Back, put.label = "Put the nozzle back";
     put.sub = mounted_ ? "into its slot, the head stays empty" : "nothing on the head";
     touchRow.icon = Icon::Sensor, touchRow.label = "Touch off on the load cell";
     touchRow.sub = machine.setting("loadcell", "0") == "1" ? "measures the tip height of the nozzle on the head"
                                                          : "no load cell (Settings > Load cell)";
-    first.icon = Icon::Move, first.label = "Teach slot 1", first.sub = "jog the nozzle holder over slot 1";
-    last.icon = Icon::Move, last.label = "Teach the last slot", last.sub = "the slots between are spaced evenly";
-    heights.icon = Icon::Gear, heights.label = "Push-on / park height", heights.chev = true;
-    heights.sub = "seesaw Z " + machine.setting("nozzle_z_pick", "?") + " / " + machine.setting("nozzle_z_drop", "?");
+    rackY.icon = Icon::Move, rackY.label = "Rack Y", rackY.sub = "the same for every slot", rackY.chev = true;
+    rackY.value = machine.setting("nozzle_y", "0");
+    push.icon = park.icon = travel.icon = Icon::Move, push.chev = park.chev = travel.chev = true;
+    push.label = "Z: push-on", push.sub = "jog the holder onto a nozzle, save";
+    push.value = machine.setting("nozzle_z_pick", "?");
+    park.label = "Z: park", park.sub = "jog until the nozzle sits in its slot, save";
+    park.value = machine.setting("nozzle_z_drop", "?");
+    pushOff.icon = Icon::Move, pushOff.chev = true;
+    pushOff.label = "Z: push-off", pushOff.sub = "putting back: in the slot, the nozzle comes off here";
+    pushOff.value = machine.setting("nozzle_z_off", "?");
+    travel.label = "Z: travel at the rack", travel.sub = "clear of the rack, free to move sideways";
+    travel.value = machine.setting("nozzle_z_safe", "?");
+    heights.icon = Icon::Gear, heights.label = "Type the heights in", heights.chev = true;
+    heights.sub = "push-on, then park";
+    invert.icon = Icon::Sensor, invert.label = "Invert slot sensors";
+    invert.sub = "full slots show empty and the other way round";
+    invert.value = machine.setting("nozzle_sensor_invert", "0") == "1" ? "on" : "off";
     rows.push_back(put);
     rows.push_back(touchRow);
-    rows.push_back(first);
-    rows.push_back(last);
+    rows.push_back(rackY);
+    for (const Slot &s : slots_)
+    {
+        Row r;
+        const std::string k = "nozzle_x_" + std::to_string(s.num);
+        r.icon = Icon::Move, r.label = "Slot " + std::to_string(s.num) + " X", r.chev = true;
+        r.value = machine.setting(k.c_str(), "0");
+        r.sub = r.value == "0" ? "not set yet" : "holder centred over this slot";
+        if (r.value == "0")
+            r.valueColor = th::WARN;
+        rows.push_back(r);
+    }
+    rows.push_back(push);
+    rows.push_back(park);
+    rows.push_back(pushOff);
+    rows.push_back(travel);
     rows.push_back(heights);
+    front.icon = Icon::Gear, front.label = "Distance to the front", front.chev = true;
+    front.sub = "from every slot, Y only; 0 = straight from above";
+    front.value = machine.setting("nozzle_slide_y", "0") + " mm";
+    rows.push_back(invert);
+    rows.push_back(front);
     list_.draw(g, NZ_ROWS, rows);
 }
 
 void NozzlesScreen::touch()
 {
-    busy_ = true;
+    busy_ = touching_ = true;
     ui.redraw();
     ui.send(
         "NOZZLE TOUCH",
         [this](const Reply &r) {
-            busy_ = false;
+            busy_ = touching_ = false;
             if (r.ok && !r.records.empty())
             {
                 char t[64];
@@ -197,15 +232,35 @@ static void editHeights()
     });
 }
 
-static void teachSlot(bool first)
+// Rack Y (slot = 0) or the X of one slot: jog there, or type it in
+static void rackPosition(int slot)
 {
-    teachScreen.openXY(first ? "Rack: slot 1" : "Rack: last slot", [first](float x, float y) {
+    const std::string key = slot ? "nozzle_x_" + std::to_string(slot) : "nozzle_y";
+    const std::string title = slot ? "Slot " + std::to_string(slot) + " X" : "Rack Y";
+    auto save = [key](float v) {
         char c[64];
-        snprintf(c, sizeof(c), "SET nozzle_%s_x %.2f", first ? "first" : "last", x);
-        ui.send(c);
-        snprintf(c, sizeof(c), "SET nozzle_%s_y %.2f", first ? "first" : "last", y);
-        ui.send(c);
-    });
+        snprintf(c, sizeof(c), "SET %s %.2f", key.c_str(), v);
+        ui.send(c, [](const Reply &r) {
+            machine.refreshSettings();
+            if (r.ok)
+                ui.toast("Saved", th::OK);
+        });
+    };
+    dialog.open(title, slot ? "Holder centred over this slot:" : "Holder centred over a slot:",
+                slot ? "only X is saved." : "only Y is saved, for every slot.",
+                {{"Cancel", Kind::Normal, nullptr},
+                 {"Type in", Kind::Normal,
+                  [key, title, slot, save] {
+                      NumberEditor::Spec e;
+                      e.title = title;
+                      e.what = slot ? "machine X of this slot" : "machine Y of every slot";
+                      e.unit = "mm";
+                      e.value = (float)atof(machine.setting(key.c_str(), "0").c_str()), e.min = -1000, e.max = 2000, e.decimals = 2;
+                      e.steps = {0.01f, 0.1f, 1, 10}, e.step = 2;
+                      numberEditor.open(e, save);
+                  }},
+                 {"Jog there", Kind::Primary, [title, slot, save] { teachScreen.openXY(title, [slot, save](float x, float y) { save(slot ? x : y); }); }}},
+                Icon::Move, th::ACCENT, 2);
 }
 
 void NozzlesScreen::action(uint16_t id)
@@ -246,13 +301,56 @@ void NozzlesScreen::action(uint16_t id)
         touch();
         break;
     case 2:
-        teachSlot(true);
+        rackPosition(0);
         break;
-    case 3:
-        teachSlot(false);
-        break;
+    }
+    if (i - base < 3)
+        return;
+    const int xs = (int)slots_.size(); // one "Slot n X" row each
+    if (i - base >= 3 && i - base < 3 + xs)
+    {
+        rackPosition(slots_[i - base - 3].num);
+        return;
+    }
+    switch (i - base - xs + 1) // the rows after them, numbered as before
+    {
     case 4:
+        teachPosScreen.open({"nozzle_z_pick", "Z: nozzle push-on", "holder pressed firmly onto a nozzle in its slot", "Z RACK"});
+        break;
+    case 5:
+        teachPosScreen.open({"nozzle_z_drop", "Z: nozzle park", "nozzle sits in its slot", "Z PARK"});
+        break;
+    case 6:
+        teachPosScreen.open({"nozzle_z_off", "Z: nozzle push-off", "holder in the slot where the nozzle comes off", "Z PUSHOFF"});
+        break;
+    case 7:
+        teachPosScreen.open({"nozzle_z_safe", "Z: travel at the rack", "holder and nozzle clear of the rack, free to move", "Z SAFE"});
+        break;
+    case 8:
         editHeights();
+        break;
+    case 10:
+    {
+        NumberEditor::Spec d;
+        d.title = "Distance to the front";
+        d.what = "Y from a slot to its front; - = towards smaller Y";
+        d.unit = "mm";
+        d.value = (float)atof(machine.setting("nozzle_slide_y", "0").c_str()), d.min = -100, d.max = 100, d.decimals = 1;
+        d.steps = {0.1f, 1, 10}, d.step = 1;
+        numberEditor.open(d, [](float v) {
+            char c[64];
+            ui.send("SET nozzle_slide_x 0");
+            snprintf(c, sizeof(c), "SET nozzle_slide_y %.2f", v);
+            ui.send(c, [](const Reply &) { machine.refreshSettings(); });
+        });
+        break;
+    }
+    case 9:
+        ui.send(machine.setting("nozzle_sensor_invert", "0") == "1" ? "SET nozzle_sensor_invert 0" : "SET nozzle_sensor_invert 1",
+                [this](const Reply &) {
+                    machine.refreshSettings();
+                    poll();
+                });
         break;
     }
 }
@@ -276,6 +374,8 @@ void NozzleLearnScreen::apply(const Reply &r)
     count_ = (int)l.integer("count");
     two_ = l.str("step") == "two";
     bits_ = l.str("bits");
+    changed_ = (int)l.integer("changed");
+    noisy_ = (int)l.integer("noisy");
     if (l.str("step") == "finished")
     {
         done_ = true;
@@ -331,8 +431,17 @@ void NozzleLearnScreen::draw(Gfx &g)
     {
         snprintf(t, sizeof(t), "Trigger slot %d of %d", next_, count_);
         g.text(t, 160, 80, Font::Big, th::TEXT, Align::Center);
-        g.text(two_ ? "Two changed at once: trigger it again" : "nozzle in or out, or a finger on the sensor", 160, 122, Font::Body,
-               two_ ? th::WARN : th::DIM, Align::Center);
+        auto list = [](int mask) {
+            std::string s;
+            for (int i = 0; i < 8; i++)
+                if ((mask >> i) & 1)
+                    s += (s.empty() ? "" : ", ") + std::to_string(i);
+            return s;
+        };
+        const std::string hint = two_     ? "Bits " + list(changed_) + " changed: wait, then again"
+                                 : noisy_ ? "Bit " + list(noisy_) + " flickers: turn its pot"
+                                          : std::string("nozzle in or out, hold it 1 s");
+        g.text(hint, 160, 122, Font::Body, two_ || noisy_ ? th::WARN : th::DIM, Align::Center);
         if (!bits_.empty())
             g.text("bits so far: " + bits_, 160, 152, Font::Body, th::DIM, Align::Center);
     }

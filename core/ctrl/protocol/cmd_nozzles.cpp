@@ -6,11 +6,11 @@
 //   NOZZLE CHANGE <n|name|0>                  put the nozzle on the head back, pick up slot n (0 = only put back)
 //   NOZZLE MOUNTED <n|0>                      tell which nozzle is on the head (no movement)
 //   NOZZLE LEARN START                        learn which sensor bit is which slot: trigger the slots in order
-//   NOZZLE LEARN                              poll it (a few times a second)  learn active= next= count= raw= step= bits=
+//   NOZZLE LEARN                              poll it (a few times a second)  learn active= next= count= changed= noisy= raw= step= bits=
 //                                             step: wait, assigned, finished, two; finished stores nozzle_bit_n
 //   NOZZLE LEARN CANCEL                       stop, nothing changes
-//   NOZZLE TOUCH                              load cell touch-off of the nozzle on the head: stores its dz
-//                                             (no nozzle / no changer: sets head2_reach)  touch slot= z= reach= dz=
+//   NOZZLE TOUCH                              load cell touch-off of the nozzle on the head
+//                                             sets worktop_z_nozzle (the worktop height, for every nozzle)  touch slot= z= reach=
 #include "commands.h"
 #include "../job/runner.h"
 #include "../nozzles.h"
@@ -24,6 +24,8 @@ static void printLearn(Print &p, unsigned raw, const char *step)
     out::num(p, PSTR("active"), learn.active());
     out::num(p, PSTR("next"), learn.next());
     out::num(p, PSTR("count"), learn.slots());
+    out::num(p, PSTR("changed"), (int)learn.changed()); // bit masks
+    out::num(p, PSTR("noisy"), (int)learn.noisy());
     out::num(p, PSTR("raw"), raw);
     out::str(p, PSTR("step"), step);
     std::string bits;
@@ -150,7 +152,6 @@ void cmdNozzle(Port &port, Args &args)
         out::num(p, PSTR("slot"), n);
         out::flt(p, PSTR("z"), z, 3);
         out::flt(p, PSTR("reach"), reach, 3);
-        out::flt(p, PSTR("dz"), n ? nozzles.slot(n).dz : 0.0f, 3);
         p.println();
         out::ok(p);
         return;

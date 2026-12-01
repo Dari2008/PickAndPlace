@@ -1,0 +1,11 @@
+{
+  "name": "pap-planner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "PC planner for the pick & place: Gerber + BOM + PnP -> .pap job, upload, machine view, feeders",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/planner.test.js test/xlsx.test.js"
+  }
+}

@@ -92,7 +92,7 @@ function onEvent(type, f) {
   if (type === 'status') { state.status = f; setLink(true); }
   else if (type === 'job') { state.job = f; if (f.state !== 'message') state.message = ''; }
   else if (type === 'message') { state.message = f.text; showMessage(); }
-  else if (type === 'scan') { state.scan = { ...(state.scan || {}), ...f, found: f.num ? [...((state.scan || {}).found || []), f] : ((state.scan || {}).found || []) }; if (f.state === 'done' || f.state === 'failed') loadFeeders(); }
+  else if (type === 'scan') { state.scan = { ...(state.scan || {}), ...f, found: f.num ? [...((state.scan || {}).found || []), f] : ((state.scan || {}).found || []) }; if (f.state === 'done' || f.state === 'failed' || +f.new) loadFeeders(); }
   else if (type === 'alarm') showAlarm(f.text);
   else if (type === 'beep') beep(+f.ms || 100);
   else if (type === 'ready') toast('Controller restarted');
@@ -135,12 +135,14 @@ function openLive(cam) {
     box.className = 'live card';
     box.innerHTML = `<div class="row spread"><b id="liveTitle"></b><span class="row">
       <button class="small" id="liveTop">Top</button><button class="small" id="liveBottom">Bottom</button>
+      ${VIEW_BTNS}
       <button class="small" id="liveClose" title="Close">✕</button></span></div>
       <img id="liveImg" alt=""><div id="liveMsg" class="dim"></div>`;
     document.body.appendChild(box);
     $('#liveTop', box).onclick = () => openLive('top');
     $('#liveBottom', box).onclick = () => openLive('bottom');
     $('#liveClose', box).onclick = closeLive;
+    viewButtons(box, () => liveCam.cam);
   }
   box.hidden = false;
   liveCam.cam = cam;
@@ -174,6 +176,19 @@ function openLive(cam) {
     }
   })();
 }
+// Live picture flipped / turned: cam_<cam>_flip_x / _flip_y / _turn, only what is shown (display and website)
+async function flipView(cam, what) {
+  const key = `cam_${cam}_${what}`;
+  const r = await send({ t: 'cmd', line: 'SETTINGS' });
+  const rec = r.ok && r.records.find((x) => x.type === 'setting' && x.f.key === key);
+  if (!rec) return toast('Update the Pi software first');
+  const now = +rec.f.value || 0;
+  await cmd(`SET ${key} ${what === 'turn' ? (Math.floor(now / 90) * 90 + 90) % 360 : now ? 0 : 1}`);
+}
+const VIEW_BTNS = '<button class="small" data-view="flip_x" title="Flip left / right">⇆</button>' +
+  '<button class="small" data-view="flip_y" title="Flip up / down">⇅</button><button class="small" data-view="turn" title="Turn 90°">⟳</button>';
+const viewButtons = (root, camNow) => root.querySelectorAll('[data-view]').forEach((b) => (b.onclick = () => flipView(camNow(), b.dataset.view)));
+
 // Light of the camera being looked at: bottom ring (calibration colour; part: part colour), top light at
 // light_top, or none (ring off, top light back to idle)
 function camLights(cam, part = false) {
@@ -319,7 +334,7 @@ function updateDash() {
   if (out) out.innerHTML = `
     <span>Pump</span><span>${String(s.pump_used) === '0' ? '<b>not connected</b> <span class="dim">(Settings › Vacuum: Pump connected)</span>' : `<b>${s.pump ?? 0}%</b> <button class="small" onclick="cmd('PUMP ${+s.pump ? 'OFF' : 'ON'}')">${+s.pump ? 'Off' : 'On'}</button>`}</span>
     <span>Valve</span><span><b>${+s.valve ? 'open' : 'closed'}</b> <button class="small" onclick="cmd('VALVE ${+s.valve ? 'OFF' : 'ON'}')">${+s.valve ? 'Close' : 'Open'}</button></span>
-    <span>Head camera fan</span><span><b>${s.cam_fan ?? '–'}%</b></span>
+    <span>Head light 2 (with the top light)</span><span><b>${s.cam_fan ?? '–'}%</b></span>
     <span>Housing fan</span><span><b>${s.box_fan ?? '–'}%</b></span>
     <span>Pi housing fan</span><span><b>${s.pi_fan ?? '–'}%</b></span>`;
 }
@@ -431,7 +446,7 @@ function renderFeeders() {
   $('#view').innerHTML = `
   <div class="card">
     <div class="row spread"><h2>Feeders</h2>
-      <div class="row"><button id="fAdd" class="small">Add feeder</button><button id="fScan" class="small primary">Auto detect</button></div></div>
+      <div class="row"><button id="fAdd" class="small">Add feeder</button><button id="fAsk" class="small">Find feeders, ask each</button><button id="fScan" class="small primary">Auto detect</button></div></div>
     <div id="scanBox"></div>
     <table><thead><tr><th>#</th><th>Name</th><th>Part ID</th><th>E1 pos</th><th>Advance</th><th>Pocket</th><th>QR ID</th><th></th></tr></thead><tbody id="fBody"></tbody></table>
   </div>`;
@@ -440,6 +455,12 @@ function renderFeeders() {
     if (!(await confirmBox('Auto detect drives E1 along the whole rail; at every feeder the top camera reads its QR code. Keep the rail and the bed clear.', 'Start'))) return;
     state.scan = { state: 'starting', found: [] };
     cmd('SCAN');
+    updateScan();
+  };
+  $('#fAsk').onclick = async () => {
+    if (!(await confirmBox('E1 homes, then drives to the far end of the rail. At every feeder it stops and you pick which feeder it is (or a new one). Keep the rail clear.', 'Start'))) return;
+    state.scan = { state: 'starting', found: [], ask: true };
+    cmd('SCAN ASK');
     updateScan();
   };
   drawFeeders();
@@ -451,12 +472,13 @@ function drawFeeders() {
   const b = $('#fBody');
   if (!b) return;
   b.innerHTML = state.feeders.map((f) => `<tr class="clickable" data-n="${f.num}"><td>${esc(f.num)}</td><td><b>${esc(f.name)}</b></td><td>${esc(f.part)}</td>
-    <td>${esc(f.pos)} mm</td><td>${+f.teeth ? esc(f.teeth) + ' teeth · ' : ''}${esc(f.advance)}°</td><td>${esc(f.next)} / ${esc(f.pockets)}</td><td class="dim mono">${esc(f.tag) || '–'}</td>
-    <td class="actions"><button class="small" data-a="advance">Test advance</button> <button class="small" data-a="del">Delete</button></td></tr>`).join('') ||
+    <td>${esc(f.pos)} mm</td><td>${+f.teeth ? esc(f.teeth) + ' holes · ' + esc(f.teeth * 4) + ' mm' : esc(f.advance) + '°'}</td><td>${esc(f.next)} / ${esc(f.pockets)}</td><td class="dim mono">${esc(f.tag) || '–'}</td>
+    <td class="actions"><button class="small" data-a="advance">Test advance</button> <button class="small" data-a="reverse" title="One advance back">Reverse</button> <button class="small" data-a="del">Delete</button></td></tr>`).join('') ||
     '<tr><td colspan="8" class="dim">No feeders yet. Use Auto detect or Add feeder.</td></tr>';
   b.querySelectorAll('tr[data-n]').forEach((tr) => (tr.onclick = (e) => {
     const n = tr.dataset.n, a = e.target.dataset.a;
     if (a === 'advance') cmd(`FEEDER ADVANCE ${n}`);
+    else if (a === 'reverse') cmd(`FEEDER REVERSE ${n}`);
     else if (a === 'del') confirmBox(`Delete feeder ${n}?`, 'Delete', true).then(async (ok) => { if (ok) { await cmd(`FEEDER DELETE ${n}`); loadFeeders(); } });
     else editFeeder(n);
   }));
@@ -468,10 +490,42 @@ function updateScan() {
   const s = state.scan;
   if (!s) { box.innerHTML = ''; return; }
   const running = !['done', 'failed'].includes(s.state);
+  if (running && s.state === 'asking') {
+    // E1 stands at a feeder: keep the form while the same question repeats
+    const key = String(s.pos);
+    if (box.dataset.ask === key) return;
+    box.dataset.ask = key;
+    if (s.answered === key) { box.innerHTML = '<div class="card" style="margin:12px 0;background:var(--panel2)">Saving …</div>'; return; }
+    const opts = state.feeders.map((f) => `<option value="${esc(f.num)}" ${+f.num === +s.near ? 'selected' : ''}>#${esc(f.num)} ${esc(f.name)} (taught at ${esc(f.pos)} mm)${+f.num === +s.near ? ' – nearest' : ''}</option>`).join('');
+    box.innerHTML = `<div class="card" style="margin:12px 0;background:var(--panel2)">
+      <div><b>Feeder switch at E1 ${esc(s.pos)} mm</b> – which feeder is this?</div>
+      <div class="row" style="margin-top:8px">${opts ? `<select id="askSel">${opts}</select><button class="small primary" id="askUse">This feeder</button>` : ''}
+      <button class="small" id="askNew">New feeder</button><button class="small" id="askSkip">Skip</button><button class="small danger" id="scanStop">Stop</button></div></div>`;
+    const answer = async (line) => {
+      state.scan.answered = key; box.dataset.ask = ''; updateScan();
+      const r = await cmd(line);
+      if (!r.ok) { state.scan.answered = null; box.dataset.ask = ''; updateScan(); }
+    };
+    const use = $('#askUse');
+    if (use) use.onclick = () => answer(`SCAN USE ${$('#askSel').value}`);
+    $('#askNew').onclick = () => answer('SCAN NEW');
+    $('#askSkip').onclick = () => answer('SCAN SKIP');
+    $('#scanStop').onclick = () => cmd('SCAN STOP');
+    return;
+  }
+  box.dataset.ask = '';
+  if (running && s.state === 'all_found') {
+    box.innerHTML = `<div class="card" style="margin:12px 0;background:var(--panel2)">
+      <div><b>Every feeder has a position.</b> Go on to the end of the rail (new feeders), or stop here?</div>
+      <div class="row" style="margin-top:8px"><button class="small primary" id="scanCont">Continue</button><button class="small danger" id="scanStop">Stop</button></div></div>`;
+    $('#scanCont').onclick = () => cmd('SCAN CONTINUE');
+    $('#scanStop').onclick = () => cmd('SCAN STOP');
+    return;
+  }
   box.innerHTML = `<div class="card" style="margin:12px 0;background:var(--panel2)"><div class="row spread">
     <span><b>Auto detect:</b> ${esc(s.state)} · E1 ${esc(s.e1 ?? '–')} mm · ${esc(s.count ?? 0)} found ${s.error ? '<span class="error">' + esc(s.error) + '</span>' : ''}</span>
     ${running ? '<button class="small danger" id="scanStop">Stop</button>' : '<button class="small" id="scanClose">Close</button>'}</div>
-    ${(s.found || []).map((f) => `<div class="dim">#${esc(f.num)} at ${esc(f.pos)} mm – ${esc(f.name)} ${f.id ? '· ' + esc(f.id) : '(no QR read' + (f.qr_error ? ': ' + esc(f.qr_error) : '') + ')'} ${+f.new ? '<span class="pill accent">new</span>' : ''}</div>`).join('')}</div>`;
+    ${(s.found || []).map((f) => `<div class="dim">#${esc(f.num)} at ${esc(f.pos)} mm – ${esc(f.name)} ${f.id ? '· ' + esc(f.id) : s.ask ? '' : '(no QR read' + (f.qr_error ? ': ' + esc(f.qr_error) : '') + ')'} ${+f.new ? '<span class="pill accent">new</span>' : ''}</div>`).join('')}</div>`;
   const stop = $('#scanStop');
   if (stop) stop.onclick = () => cmd('SCAN STOP');
   const close = $('#scanClose');
@@ -483,15 +537,22 @@ async function editFeeder(n) {
   if (!r.ok) return;
   const f = r.records.find((x) => x.type === 'feeder').f;
   const pockets = r.records.filter((x) => x.type === 'pocket').map((x) => x.f);
+  const tr = await cmd('FEEDER TYPES', { quiet: true });
+  const types = tr.ok ? tr.records.filter((x) => x.type === 'ftype').map((x) => x.f) : [];
   const m = modal(`
     <div class="row spread"><h2>Feeder ${esc(f.num)}</h2><button class="small" onclick="closeModal()">Close</button></div>
     <div class="kv">
+      <span>Feeder type</span><span class="row"><select id="eType"><option value="none">Manual (pockets taught one by one)</option>
+        ${types.map((t) => `<option value="${esc(t.id)}" ${t.id === f.type ? 'selected' : ''}>${esc(t.name)} – ${esc(t.fit)} parts in the ${esc(t.window)} mm opening</option>`).join('')}</select></span>
+      <span>Dot</span><span class="row"><span class="mono">${+f.dot ? `X ${esc(f.dot_x)} · Y ${esc(f.dot_y)}` : 'not taught'}</span>
+        <button class="small" id="eDot" ${f.type ? '' : 'disabled title="Set the feeder type first"'}>Nozzle is on the dot: calculate pockets</button></span>
       <span>Name</span><input id="eName" value="${esc(f.name)}" maxlength="20">
       <span>Part ID</span><input id="ePart" value="${esc(f.part)}" maxlength="12">
       <span>E1 position</span><span class="row"><input id="ePos" type="number" step="0.01" value="${esc(f.pos)}"> mm <button class="small" id="eGoto">Go there</button></span>
-      <span>Advance</span><span class="row"><input id="eTeeth" type="number" min="0" step="1" value="${esc(f.teeth || 0)}" style="width:70px"> teeth
+      <span>Part height</span><span class="row"><input id="ePartH" type="number" min="0" max="50" step="0.01" value="${esc(f.part_height || 0)}" style="width:90px"> mm <span class="dim">a job places it this much higher</span></span>
+      <span>Advance</span><span class="row"><input id="eTeeth" type="number" min="0" step="1" value="${esc(f.teeth || 0)}" style="width:70px"> sprocket holes (4 mm each)
         <span class="dim">(0 = degrees:</span><input id="eAdv" type="number" step="0.1" value="${esc(f.advance)}" style="width:80px"><span class="dim">°)</span>
-        <button class="small" id="eTest">Test advance</button></span>
+        <button class="small" id="eTest">Test advance</button> <button class="small" id="eRev" title="One advance back: the tape goes back in">Reverse feed</button></span>
       <span>QR code</span><span class="row"><span class="mono">${esc(f.tag) || '–'}</span><button class="small" id="eQr">Read QR</button>
         <button class="small" id="eQrTeach" title="Jog the top camera onto this feeder's QR code first">Teach QR position</button>
         <button class="small" onclick="openLive('top')">Live top camera</button></span>
@@ -506,12 +567,26 @@ async function editFeeder(n) {
     <div class="row" style="margin-top:10px"><button class="small" onclick="openLive('top')">Live top camera</button><button class="small" id="pHere">Add pocket at the head position</button>
       <input type="number" step="0.01" id="pX" placeholder="X"><input type="number" step="0.01" id="pY" placeholder="Y"><button class="small" id="pAdd">Add</button></div>`);
   const reopen = () => editFeeder(n);
+  $('#eType', m).onchange = async () => {
+    const v = $('#eType', m).value;
+    if (v !== 'none' && +f.dot && !(await confirmBox('The pockets of this feeder are replaced by the ones of this type (from the dot).', 'Set type'))) { reopen(); return; }
+    const res = await cmd(`FEEDER SET ${n} type=${v}`);
+    if (res.ok) { toast('Type set'); loadFeeders(); }
+    reopen();
+  };
+  $('#eDot', m).onclick = async () => {
+    if (!(await confirmBox('The nozzle is centred on this feeder\'s dot right now? The pockets are calculated from it (the ones taught are replaced).', 'Calculate'))) return;
+    const res = await cmd(`FEEDER DOT ${n} HERE`);
+    if (res.ok) { toast(`${res.records.filter((x) => x.type === 'pocket').length} pockets calculated`); loadFeeders(); }
+    reopen();
+  };
   $('#eSave', m).onclick = async () => {
-    const res = await cmd(`FEEDER SET ${n} ${q('name=' + $('#eName', m).value)} ${q('part=' + $('#ePart', m).value)} pos=${+$('#ePos', m).value} ${+$('#eTeeth', m).value > 0 ? 'teeth=' + Math.round(+$('#eTeeth', m).value) : 'advance=' + +$('#eAdv', m).value} next=${+$('#eNext', m).value}`);
+    const res = await cmd(`FEEDER SET ${n} ${q('name=' + $('#eName', m).value)} ${q('part=' + $('#ePart', m).value)} pos=${+$('#ePos', m).value} part_height=${+$('#ePartH', m).value || 0} ${+$('#eTeeth', m).value > 0 ? 'teeth=' + Math.round(+$('#eTeeth', m).value) : 'advance=' + +$('#eAdv', m).value} next=${+$('#eNext', m).value}`);
     if (res.ok) { toast('Saved'); loadFeeders(); }
   };
   $('#eGoto', m).onclick = () => cmd(`FEEDER GOTO ${n}`);
   $('#eTest', m).onclick = () => cmd(`FEEDER ADVANCE ${n}`);
+  $('#eRev', m).onclick = () => cmd(`FEEDER REVERSE ${n}`);
   $('#eQr', m).onclick = async () => { const r = await cmd(`FEEDER QR ${n}`); if (r.ok) { toast('QR code read'); loadFeeders(); reopen(); } };
   $('#eQrTeach', m).onclick = async () => { if (await confirmBox('The top camera is centred on this feeder\'s QR code right now?', 'Teach')) { const r = await cmd(`FEEDER QR TEACH ${n}`); if (r.ok) toast('QR position taught'); } };
   $('#eReset', m).onclick = async () => { await cmd(`FEEDER RESET ${n}`); reopen(); };
@@ -642,11 +717,11 @@ function updateMove() {
 // The rack (NOZZLES / NOZZLE), sensors refreshed every 1.5 s; rack geometry = nozzle_* settings.
 const NOZZLE_KEYS = [
   ['nozzle_count', 'Slots in the rack (0 = no changer)'],
-  ['nozzle_first_x', 'Slot 1 X'], ['nozzle_first_y', 'Slot 1 Y'],
-  ['nozzle_last_x', 'Last slot X'], ['nozzle_last_y', 'Last slot Y'],
-  ['nozzle_z_pick', 'Push-on Z (seesaw, − = nozzle side down)'], ['nozzle_z_drop', 'Park Z (nozzle sits in the slot)'],
+  ['nozzle_y', 'Rack Y (every slot)'],
+  ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => ['nozzle_x_' + n, 'Slot ' + n + ' X (0 = not set)']),
+  ['nozzle_z_pick', 'Push-on Z (seesaw, − = nozzle side down)'], ['nozzle_z_drop', 'Park Z (nozzle sits in the slot)'], ['nozzle_z_off', 'Push-off Z (putting back: the slot takes the nozzle)'],
   ['nozzle_z_safe', 'Travel Z at the rack'], ['nozzle_slide_x', 'Slide X into / out of the slot (0 = straight)'],
-  ['nozzle_slide_y', 'Slide Y'], ['nozzle_speed', 'Speed at the rack (mm/s)'], ['nozzle_wait_ms', 'Pause while pushed on (ms)'],
+  ['nozzle_slide_y', 'Slide Y'], ['nozzle_speed', 'X / Y speed at the rack (mm/s)'], ['nozzle_speed_z', 'Z speed at the rack (mm/s)'], ['nozzle_off_check', 'Check push-off with the seesaw flag (1 / 0)'], ['nozzle_home_z', 'Home Z after putting down and picking up (1 / 0)'], ['nozzle_cur', 'Z motor current at the rack (mA, 0 = normal)'], ['nozzle_wait_ms', 'Pause while pushed on (ms)'],
   ['nozzle_sensor_invert', 'Sensor signal LOW = nozzle present (1)'], ['nozzle_check', 'Check every step with the sensors (1 / 0)'],
   ['nozzle_touchoff', 'Touch off on the load cell after every change (1 / 0)'],
   ['loadcell', 'Load cell fitted (HX711 on Octopus EXP1) (1 / 0)'], ['loadcell_x', 'Load cell pad X (vacuum nozzle over it)'],
@@ -691,7 +766,7 @@ async function renderNozzles() {
         <td><input class="nzName" value="${esc(s.name)}" maxlength="15" style="width:110px"></td>
         <td><input class="nzDx" type="number" step="0.01" value="${esc(s.dx)}" style="width:80px"></td>
         <td><input class="nzDy" type="number" step="0.01" value="${esc(s.dy)}" style="width:80px"></td>
-        <td><input class="nzDz" type="number" step="0.01" value="${esc(s.dz ?? 0)}" style="width:80px" title="tip reaches this much further than head2_reach (load cell)"></td>
+        <td><input class="nzDz" type="number" step="0.01" value="${esc(s.dz ?? 0)}" style="width:80px" title="not used any more"></td>
         <td>${sensor}</td>
         <td class="actions"><button class="small nzSave">Save</button> <button class="small primary nzPick" ${+s.mounted ? 'disabled' : ''}>Pick up</button></td></tr>`;
     }).join('');
@@ -717,7 +792,7 @@ async function renderNozzles() {
     out('touching off on the load cell …');
     const res = await cmd('NOZZLE TOUCH');
     const t = res.ok && res.records.find((x) => x.type === 'touch');
-    out(t ? `Tip height: reach ${(+t.f.reach).toFixed(3)} mm` + (+t.f.slot ? ` (slot ${t.f.slot}: ${(+t.f.dz >= 0 ? '+' : '') + (+t.f.dz).toFixed(3)} mm)` : ' (head2_reach set)') : 'Touch-off failed: ' + res.error);
+    out(t ? `Tip height: reach ${(+t.f.reach).toFixed(3)} mm` + (+t.f.slot ? ` (slot ${t.f.slot}: ${(+t.f.dz >= 0 ? '+' : '') + (+t.f.dz).toFixed(3)} mm)` : ' (worktop_z_nozzle set)') : 'Touch-off failed: ' + res.error);
     load();
   };
   $('#nzPut').onclick = async () => {
@@ -762,7 +837,7 @@ function renderCameras() {
     <div class="card">
       <div class="row spread"><h2>Camera</h2>
         <div class="row"><button class="small" data-cam="top">Top</button><button class="small" data-cam="bottom">Bottom</button>
-          <button class="small" id="cLight">Light</button></div></div>
+          <button class="small" id="cLight">Light</button>${VIEW_BTNS}</div></div>
       <img id="camImg" class="campic" alt="camera picture">
       <div class="row" style="margin-top:10px"><button id="cMeasure">Measure part</button><button id="cFid">Find mark</button>
         <button id="cCenter">Centre on mark</button><button id="cSave">Save picture</button></div>
@@ -793,6 +868,7 @@ function renderCameras() {
     updateCameras();
   };
   document.querySelectorAll('[data-cam]').forEach((b) => (b.onclick = () => pick(b.dataset.cam)));
+  viewButtons($('#view'), () => cam);
   const steps = document.querySelectorAll('.cstep');
   const pickStep = (s) => { step = s; steps.forEach((b) => b.classList.toggle('primary', +b.dataset.s === s)); };
   steps.forEach((b) => (b.onclick = () => pickStep(+b.dataset.s)));
@@ -872,19 +948,25 @@ function renderCalibrate() {
       fields([['steps_x', 'X steps / mm'], ['steps_y', 'Y steps / mm'], ['steps_z', 'Z steps / mm'], ['steps_e1', 'E1 steps / mm'], ['steps_paste', 'Paste plunger steps / mm']])),
 
     sec(2, 'heads', 'Heads: seesaw and paste tip', 'Z is the seesaw: 0 = level, − lowers the nozzle (head 2), + lowers the paste tip (head 1); if it is the other way round, set invert_z 1. Use a sheet of paper on the bed as feeler. The vacuum nozzles are sprung, so their reach is not jogged: it comes from the load cell touch-off (Nozzles).',
-      stepRow('Paste tip reach', 'Jog Z up until the paste tip just grips the paper.', btn('reach1', 'Paste tip touches the bed')) +
+      stepRow('Worktop: nozzle', 'Jog Z down until the nozzle tip just touches the worktop. Not needed with the load cell touch-off.', btn('reach2', 'Nozzle touches the worktop')) +
+      stepRow('Worktop: paste tip', 'Jog Z up until the paste tip just grips the paper.', btn('reach1', 'Paste tip touches the worktop')) +
+      stepRow('Feeder pickup height', 'After the worktop. Nozzle tip on a part in a feeder.', btn('pickHere', 'Pickup = here')) +
       stepRow('Paste tip offset 1/2', 'Jog X / Y until the nozzle tip is exactly over a mark (pen dot, fiducial).', btn('h1mark', 'Nozzle is on the mark')) +
       stepRow('Paste tip offset 2/2', 'Now jog X / Y until the paste tip is over the same mark.', btn('h1off', 'Paste tip is on the mark')) +
-      fields(['head2_reach', 'head1_reach', 'head1_offset_x', 'head1_offset_y', 'pick_height', 'z_home'])),
+      stepRow('Lowest Z: placing', 'Jog the nozzle as low as it may go on the plate; this Z is stored as it is. No limit: −50.', btn('zminPlace', 'Lowest = here')) +
+      stepRow('Lowest Z: feeder pick', 'Jog the nozzle as low as it may go at a feeder.', btn('zminPick', 'Lowest = here')) +
+      stepRow('Lowest Z: paste', 'Jog the paste tip as low as it may go on the plate.', btn('zminPaste', 'Lowest = here')) +
+      fields(['worktop_z_nozzle', 'worktop_z_paste', 'head1_offset_x', 'head1_offset_y', 'pick_z', 'place_min_z', 'pick_min_z', 'paste_min_z', 'z_home'])),
 
     sec(3, 'bottom', 'Bottom camera', 'Before the top camera. Light on, nozzle tip (no part) roughly above the bottom camera, at the height it looks at parts.',
       stepRow('Live picture', 'A small window with the camera picture that stays open while you jog and calibrate.', `<button class="small" onclick="openLive('bottom')">Live bottom camera</button>`) +
       stepRow('Calibrate', 'The head moves around by a few mm: scale, skew, rotation centre and the look position are measured.', btn('calBottom', 'Calibrate', 'primary')) +
       stepRow('Checkerboard', 'After Calibrate: <a href="/checkerboard.html" target="_blank">print a checkerboard</a> (square size = cal_grid), lay it face down over the camera, sharp and filling the picture. One picture: lens distortion and exact scale.', btn('calBottomGrid', 'Checkerboard', 'primary')) +
       stepRow('Lens without checkerboard', 'Instead of the checkerboard: tip still in the picture centre, it moves the tip to 9 places across the picture.', btn('calBottomLens', 'Lens')) +
+      stepRow('Height', 'Nozzle tip sharp in the picture (Calibrate stores it, too).', btn('camZ', 'Camera Z = here')) +
       stepRow('Rotation direction', 'A part on the nozzle above the bottom camera; the nozzle turns a little.', btn('rotSign', 'Measure')) +
       stepRow('Test', 'A part on the nozzle: is it found (green outline in the picture)?', btn('testPart', 'Measure part')) +
-      fields(['cal_grid', 'cam_bottom_x', 'cam_bottom_y', 'cam_bottom_z', 'cam_bottom_cx', 'cam_bottom_cy', 'cam_bottom_rot_sign', 'cam_bottom_m00', 'cam_bottom_m01', 'cam_bottom_m10', 'cam_bottom_m11', 'cam_bottom_k1', 'cam_bottom_k2'])),
+      fields(['cal_grid', 'cam_bottom_x', 'cam_bottom_y', 'cam_bottom_z', 'cam_bottom_cx', 'cam_bottom_cy', 'cam_bottom_rot_sign', 'cam_bottom_m00', 'cam_bottom_m01', 'cam_bottom_m10', 'cam_bottom_m11', 'cam_bottom_k1', 'cam_bottom_k2', 'cam_bottom_turn', 'cam_bottom_flip_x', 'cam_bottom_flip_y'])),
 
     sec(4, 'top', 'Top camera', 'Best with a printed checkerboard; a mark on the bed (fiducial, pen dot) works too. Light on.',
       stepRow('Live picture', 'A small window with the camera picture that stays open while you jog and calibrate.', `<button class="small" onclick="openLive('top')">Live top camera</button>`) +
@@ -894,7 +976,7 @@ function renderCalibrate() {
       stepRow('Offset 1/2', 'Jog the nozzle tip exactly onto the mark.', btn('topMark', 'Remember nozzle')) +
       stepRow('Offset 2/2', 'Jog the top camera roughly above the same mark.', btn('topOff', 'Measure offset')) +
       stepRow('Test', 'Is the mark found (green circle)?', btn('testMark', 'Find mark') + btn('centerMark', 'Centre on mark')) +
-      fields(['cal_grid', 'cam_top_off_x', 'cam_top_off_y', 'cam_top_m00', 'cam_top_m01', 'cam_top_m10', 'cam_top_m11', 'cam_top_k1', 'cam_top_k2'])),
+      fields(['cal_grid', 'cam_top_off_x', 'cam_top_off_y', 'cam_top_m00', 'cam_top_m01', 'cam_top_m10', 'cam_top_m11', 'cam_top_k1', 'cam_top_k2', 'cam_top_turn', 'cam_top_flip_x', 'cam_top_flip_y'])),
 
     sec(5, 'loadcell', 'Load cell (nozzle tip height)', 'The pad on the load cell between the feeders. Nothing on the pad for the tare.',
       live('lcLive') +
@@ -903,16 +985,21 @@ function renderCalibrate() {
       stepRow('Pad height 1/2', 'Nozzle on the bed (paper), anywhere.', btn('lcBed', 'Nozzle touches the bed')) +
       stepRow('Pad height 2/2', 'Nozzle centred over the pad, jog Z down until it just touches it. Sets the pad position and height.', btn('lcPad', 'Nozzle touches the pad')) +
       stepRow('Touch off', 'Measures the nozzle on the head on the pad (sets its tip height).', btn('lcTouch', 'Touch off', 'primary')) +
-      fields(['loadcell', 'loadcell_x', 'loadcell_y', 'loadcell_height', 'nozzle_touchoff'])),
+      stepRow('Paste tip', 'Measures the paste tip on the pad at 1 mm/s (sets worktop_z_paste). Needs the paste tip offset.', btn('lcPaste', 'Touch off paste tip')) +
+      fields(['loadcell', 'loadcell_x', 'loadcell_y', 'loadcell_height', 'lc_trigger_nozzle', 'lc_trigger_paste', 'nozzle_touchoff'])),
 
     sec(6, 'rack', 'Nozzle rack', 'Positions and heights of the push-on nozzle rack. Names and offsets per slot: Nozzles tab.',
-      stepRow('First slot', 'Nozzle centred above slot 1.', btn('rackFirst', 'Slot 1 = here')) +
-      stepRow('Last slot', 'Nozzle centred above the last slot.', btn('rackLast', 'Last slot = here')) +
+      stepRow('Rack Y', 'Holder centred above any slot: saves only Y, the same for every slot.', btn('rackY', 'Rack Y = here')) +
+      stepRow('Slot X', 'Holder centred above this slot: saves only its X.', '<select id="rackSlotN">' + [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<option>${n}</option>`).join('') + '</select> ' + btn('rackX', 'X = here')) +
+      stepRow('Front', 'Distance from every slot to its front, along Y (− = towards smaller Y). Putting back goes straight in from there, picking up straight out to there. 0 = from above.', '<input type="number" id="rackFrontMm" step="1" style="width:80px"> <span class="dim">mm</span> ' + btn('rackFront', 'Save')) +
       stepRow('Push-on height', 'Nozzle side down until a nozzle in its slot is pushed on firmly.', btn('rackPick', 'Push-on Z = here')) +
       stepRow('Park height', 'Height at which a nozzle sits in its slot (lifting from there pulls it off).', btn('rackDrop', 'Park Z = here')) +
+      stepRow('Push-off height', 'Putting back: in the slot the holder goes from park to this height and the slot takes the nozzle; then travel height.', btn('rackOff', 'Push-off Z = here')) +
+      stepRow('Travel height', 'Nozzle on the head clears the other nozzles.', btn('rackSafe', 'Travel Z = here')) +
+      stepRow('Invert the slot sensors', 'Full slots show empty and the other way round.', btn('rackInvert', 'Invert')) +
       stepRow('Sensor order', 'Set nozzle_count first. Then trigger the slots in order, 1 first: nozzle in or out, or a finger on the sensor.', btn('rackLearn', 'Start', 'primary') + btn('rackLearnStop', 'Cancel'), live('rackLearnLive')) +
       stepRow('Test', 'Put the nozzle back / pick slot 1 up.', btn('rackPut', 'Put back') + btn('rackOne', 'Pick up slot 1')) +
-      fields(['nozzle_count', 'nozzle_first_x', 'nozzle_first_y', 'nozzle_last_x', 'nozzle_last_y', 'nozzle_z_pick', 'nozzle_z_drop', 'nozzle_z_safe', 'nozzle_sensor_invert'])),
+      fields(['nozzle_count', 'nozzle_y', ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => 'nozzle_x_' + n), 'nozzle_z_pick', 'nozzle_z_drop', 'nozzle_z_off', 'nozzle_z_safe', 'nozzle_sensor_invert'])),
 
     sec(7, 'vacuum', 'Vacuum sensor', 'Three readings set when a part counts as picked.',
       live('vacLive') +
@@ -965,13 +1052,29 @@ function renderCalibrate() {
 
     sec(14, 'display', 'Touch screen', 'The machine display\'s touch.',
       stepRow('Calibrate touch', 'Opens the calibration on the display: tap the 4 crosses there, one after the other. Press the joystick to cancel.', btn('touchCal', 'Calibrate touch'))),
+
+    sec(15, 'tests', 'Tests', 'One action at a time, Z moves slowly. Home first. Stop ends any of them.',
+      stepRow('Nozzle height, slow', 'Load cell, 1 mm/s all the way from level; saves the height.', btn('tTouch', 'Measure')) +
+      stepRow('Nozzle', 'Pick one up or put the one on the head into an empty slot. Check: slot sensor, camera, load cell (1 mm/s).',
+        `<select id="tSlot"></select> <label><input type="checkbox" id="tCam" checked> camera</label> <label><input type="checkbox" id="tLc" checked> load cell</label>
+         ${btn('tChange', 'PICK UP + check')} ${btn('tPut', 'PUT BACK into this slot')} ${btn('tCheck', 'Check only')}`) +
+      stepRow('Part', 'From a feeder, or your own: vacuum on, hold it on the nozzle.',
+        `<select id="tFeeder"></select> ${btn('tPick', 'Pick')} ${btn('tVac', 'Vacuum on / off')} ${btn('tOrient', 'Turn to 90°')} ${btn('tPlace', 'Place')}
+         ${btn('tAll', 'All in one (feeder)', 'primary')} ${btn('tOwn', 'Orientation + place (own part)')}`) +
+      stepRow('Test place', 'Where it places: nozzle (part on it) at that spot and height.', btn('tHere', 'Test place = here')) +
+      stepRow('Stop', 'Stops the running action.', btn('tStop', 'Stop', 'danger')) +
+      fields(['test_place_x', 'test_place_y', 'test_place_z'])),
+
+    sec(16, 'keepout', 'Keep-out zones', 'Rectangles on the worktop. In there the nozzle / paste tip may not be lower than the height given (above the worktop, −50 = off). Moves that would are refused, the joystick stops. Only after homing.',
+      `<div style="overflow-x:auto"><table><thead><tr><th>Name</th><th>X1</th><th>Y1</th><th>X2</th><th>Y2</th><th>Nozzle</th><th>Paste</th><th>On</th><th></th></tr></thead><tbody id="koBody"></tbody></table></div>` +
+      stepRow('New zone', 'Set both corners and at least one height, then switch it on.', btn('koAdd', 'Add a zone'))),
   ];
 
   $('#view').innerHTML = `<div class="calgrid">
     <div class="card calside">
       <div class="row spread"><h2>Machine</h2>
         <div class="row"><button class="small" data-cam="top">Top</button><button class="small" data-cam="bottom">Bottom</button>
-          <button class="small" id="kLight">Light</button></div></div>
+          <button class="small" id="kLight">Light</button>${VIEW_BTNS}</div></div>
       <img id="kImg" class="campic" alt="camera picture"><div id="kCamErr" class="dim"></div>
       <div class="axisbox" id="kAxes" style="margin-top:10px"></div>
       <div class="row" style="margin-top:10px">Step ${[0.01, 0.1, 1, 10].map((s) => `<button class="small kstep" data-s="${s}">${s}</button>`).join('')}</div>
@@ -998,6 +1101,7 @@ function renderCalibrate() {
     updateCalibrate();
   };
   document.querySelectorAll('[data-cam]').forEach((b) => (b.onclick = () => pickCam(b.dataset.cam)));
+  viewButtons($('#view'), () => cam);
   const steps = document.querySelectorAll('.kstep');
   const pickStep = (s) => { step = s; steps.forEach((b) => b.classList.toggle('primary', +b.dataset.s === s)); };
   steps.forEach((b) => (b.onclick = () => pickStep(+b.dataset.s)));
@@ -1071,7 +1175,46 @@ function renderCalibrate() {
     const sel = $('#fQr');
     if (!sel) return;
     const list = r.ok ? r.records.filter((x) => x.type === 'feeder').map((x) => x.f) : [];
+    const tf = $('#tFeeder');
+    if (tf) tf.innerHTML = list.length ? list.map((f) => `<option value="${esc(f.num)}">${esc(f.num)}: ${esc(f.name || f.part || '')}</option>`).join('') : '<option value="">no feeders</option>';
     sel.innerHTML = list.length ? list.map((f) => `<option value="${esc(f.num)}">${esc(f.num)}: ${esc(f.name || f.part || '')}</option>`).join('') : '<option value="">no feeders</option>';
+  });
+
+  send({ t: 'cmd', line: 'NOZZLES' }).then((r) => {
+    const sel = $('#tSlot');
+    if (!sel || !r.ok) return;
+    sel.innerHTML = r.records.filter((x) => x.type === 'nozzle').map((x) => `<option value="${esc(x.f.num)}">${esc(x.f.num)} ${esc(x.f.name || '')}</option>`).join('');
+  });
+  const tOpt = () => `cam=${$('#tCam').checked ? 1 : 0} touch=${$('#tLc').checked ? 1 : 0}`;
+  const tFeeder = () => { const v = $('#tFeeder').value; if (!v) throw new Error('no feeders yet'); return v; };
+
+  const loadKeepout = async () => {
+    const body = $('#koBody');
+    const r = await send({ t: 'cmd', line: 'KEEPOUT' });
+    if (!body || !r.ok || show.gen !== gen) return;
+    const num = (k, v) => `<td><input type="number" step="0.1" data-z="${k}" value="${esc(v)}" style="width:72px"></td>`;
+    body.innerHTML = r.records.filter((x) => x.type === 'zone').map(({ f }) => `<tr data-n="${esc(f.num)}"><td><input data-z="name" value="${esc(f.name)}" maxlength="15" style="width:90px"></td>
+      ${['x1', 'y1', 'x2', 'y2', 'nozzle', 'paste'].map((k) => num(k, f[k])).join('')}
+      <td><input type="checkbox" data-z="on" ${+f.on ? 'checked' : ''}></td>
+      <td class="actions"><button class="small" data-ko="CORNER 1">Corner 1 = here</button> <button class="small" data-ko="CORNER 2">Corner 2 = here</button> <button class="small" data-ko="DELETE">Delete</button></td></tr>`).join('') ||
+      '<tr><td class="dim" colspan="9">No zones yet.</td></tr>';
+    body.querySelectorAll('tr[data-n]').forEach((tr) => {
+      const n = tr.dataset.n;
+      tr.querySelectorAll('[data-z]').forEach((el) => (el.onchange = async () => {
+        await cmd(`KEEPOUT ${n} ${el.dataset.z}=${el.type === 'checkbox' ? (el.checked ? 1 : 0) : el.value.replace(/\s/g, '')}`);
+        loadKeepout();
+      }));
+      tr.querySelectorAll('[data-ko]').forEach((b) => (b.onclick = async () => {
+        if (b.dataset.ko === 'DELETE' && !(await confirmBox('Delete this zone?', 'Delete', true))) return;
+        await cmd(`KEEPOUT ${n} ${b.dataset.ko}`);
+        loadKeepout();
+      }));
+    });
+  };
+  loadKeepout();
+  send({ t: 'cmd', line: 'GET nozzle_slide_y' }).then((r) => {
+    const el = $('#rackFrontMm'), v = r.ok && r.records.find((x) => x.type === 'set');
+    if (el && v) el.value = v.f.value;
   });
 
   // ---- actions: each returns the text shown under its step ----
@@ -1116,8 +1259,30 @@ function renderCalibrate() {
       if (!old) throw new Error('no current value for ' + key);
       return set([[key, (old * a.d / m).toFixed(3)]]);
     },
-    reach2: async () => { const p = P(); if (p.z >= 0) throw new Error('Z must be below 0 (nozzle side down). If the nozzle goes down at Z > 0, the seesaw runs backwards: set invert_z 1, then home Z again.'); return set([['head2_reach', f3(-p.z)]]); },
-    reach1: async () => { const p = P(); if (p.z <= 0) throw new Error('Z must be above 0 (paste side down). If the paste tip goes down at Z < 0, the seesaw runs backwards: set invert_z 1, then home Z again.'); return set([['head1_reach', f3(p.z)]]); },
+    reach2: () => run('CAL Z NOZZLE'),
+    reach1: () => run('CAL Z PASTE'),
+    pickHere: () => run('CAL Z PICK'),
+    koAdd: async () => { const t = await run('KEEPOUT ADD'); loadKeepout(); return t; },
+    tTouch: () => run('TEST TOUCH speed=1', 'The nozzle goes to the load cell pad and down at 1 mm/s. Start?'),
+    tChange: () => run(`TEST CHANGE ${$('#tSlot').value} ${tOpt()}`, `PICK UP nozzle ${$('#tSlot').value}? A nozzle on the head is PUT BACK first.`),
+    tPut: () => run(`TEST PUT ${$('#tSlot').value}`, `PUT BACK the nozzle on the head into slot ${$('#tSlot').value}?`),
+    tCheck: () => run(`TEST CHECK ${tOpt()}`, 'The nozzle goes to the bottom camera / load cell. Start?'),
+    tPick: () => run(`TEST PICK ${tFeeder()}`),
+    tVac: async () => {
+      const on = state.status.valve === '1' || state.status.valve === 1;
+      await cmd(on ? 'VALVE OFF' : 'PUMP ON');
+      await cmd(on ? 'PUMP OFF' : 'VALVE ON');
+      return on ? 'vacuum off' : 'vacuum on';
+    },
+    tOrient: () => run('TEST ORIENT'),
+    tPlace: () => run('TEST PLACE'),
+    tAll: () => run(`TEST PART ${tFeeder()}`, 'Picks, turns the part to 90° over the bottom camera and places it at the test place (offset corrected). Start?'),
+    tOwn: () => run('TEST PART 0', 'Turns the part on the nozzle to 90° over the bottom camera and places it at the test place (offset corrected). Start?'),
+    tHere: async () => { const p = P(); await set([['test_place_x', p.x], ['test_place_y', p.y]]); return run('CAL Z TEST'); },
+    tStop: async () => { await cmd('HALT'); return 'stopped'; },
+    zminPlace: () => run('CAL ZMIN PLACE'),
+    zminPick: () => run('CAL ZMIN PICK'),
+    zminPaste: () => run('CAL ZMIN PASTE'),
     h1mark: async () => { mem.h1 = P(); return `nozzle at X ${mem.h1.x} Y ${mem.h1.y} remembered`; },
     h1off: async () => {
       if (!mem.h1) throw new Error('do step 1/2 first');
@@ -1179,21 +1344,34 @@ function renderCalibrate() {
       if (p.z <= mem.bed.z) throw new Error('the pad must be higher than the bed (Z above the bed value)');
       return set([['loadcell_x', p.x], ['loadcell_y', p.y], ['loadcell_height', f3(p.z - mem.bed.z)]]);
     },
+    lcPaste: () => run('TEST TOUCH PASTE speed=1', 'The paste tip goes to the load cell pad and down at 1 mm/s. Start?'),
     lcTouch: () => run('NOZZLE TOUCH', 'The nozzle goes to the pad and touches it. Start?'),
-    rackFirst: async () => { const p = P(); return set([['nozzle_first_x', p.x], ['nozzle_first_y', p.y]]); },
-    rackLast: async () => { const p = P(); return set([['nozzle_last_x', p.x], ['nozzle_last_y', p.y]]); },
-    rackPick: async () => set([['nozzle_z_pick', P().z]]),
-    rackDrop: async () => set([['nozzle_z_drop', P().z]]),
+    rackY: async () => { const p = P(); return set([['nozzle_y', p.y]]); },
+    rackX: async () => { const p = P(); return set([['nozzle_x_' + $('#rackSlotN').value, p.x]]); },
+    camZ: () => run('CAL Z CAMERA'),
+    rackPick: () => run('CAL Z RACK'),
+    rackDrop: () => run('CAL Z PARK'),
+    rackOff: () => run('CAL Z PUSHOFF'),
+    rackFront: async () => set([['nozzle_slide_x', 0], ['nozzle_slide_y', f3($('#rackFrontMm').value)]]),
+    rackSafe: () => run('CAL Z SAFE'),
+    rackInvert: async () => {
+      const r = await send({ t: 'cmd', line: 'GET nozzle_sensor_invert' });
+      if (!r.ok) throw new Error(r.error);
+      const on = r.records.find((x) => x.type === 'set').f.value === '1';
+      await set([['nozzle_sensor_invert', on ? 0 : 1]]);
+      return on ? 'not inverted' : 'inverted';
+    },
     rackLearn: async () => {
       const box = $('#rackLearnLive');
       let r = await cmd('NOZZLE LEARN START');
       if (!r.ok) throw new Error(r.error);
       renderCalibrate.learning = true;
+      const list = (m) => [...Array(8).keys()].filter((i) => (Number(m) >> i) & 1).join(', ');
       for (;;) {
         const f = r.records[0].f;
         if (f.step === 'finished') { box.textContent = ''; return `Saved: slot 1..${f.count} = bit ${f.bits}`; }
         if (!renderCalibrate.learning || !document.contains(box)) break;
-        box.textContent = `Trigger slot ${f.next} of ${f.count}` + (f.step === 'two' ? ': two changed at once, trigger it again' : '') + (f.bits ? ` (bits so far: ${f.bits})` : '');
+        box.textContent = `Trigger slot ${f.next} of ${f.count}` + (f.step === 'two' ? `: bits ${list(f.changed)} changed at once. Let go, wait 2 s, trigger it again` : ': hold it 1 s') + (Number(f.noisy) ? `. Bit ${list(f.noisy)} flickers: turn that sensor's pot` : '') + (f.bits ? ` (bits so far: ${f.bits})` : '');
         await new Promise((go) => setTimeout(go, 250));
         r = await cmd('NOZZLE LEARN');
         if (!r.ok) { box.textContent = ''; throw new Error(r.error); }
@@ -1506,7 +1684,7 @@ function logConsole(text, cls = '') {
 function renderConsole() {
   $('#view').innerHTML = `<div class="card"><div class="row spread"><h2>Console</h2><span class="dim">Commands: see protocol.md · HELP lists them</span></div>
     <div class="console" id="console">${consoleLines.map((l) => `<div class="${l.cls}">${esc(l.text)}</div>`).join('')}</div>
-    <form class="row" id="cForm" style="margin-top:10px"><input id="cLine" style="flex:1" placeholder="e.g. STATUS, LS /jobs, FEEDER 3, SET pick_height 1.5" autocomplete="off"><button class="primary">Send</button></form></div>`;
+    <form class="row" id="cForm" style="margin-top:10px"><input id="cLine" style="flex:1" placeholder="e.g. STATUS, LS /jobs, FEEDER 3, SET pick_z -20" autocomplete="off"><button class="primary">Send</button></form></div>`;
   const c = $('#console');
   c.scrollTop = c.scrollHeight;
   const history = renderConsole.history || (renderConsole.history = []);

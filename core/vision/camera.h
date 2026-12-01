@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 #include "image.h"
+#include "picture_view.h"
 
 struct Frame
 {
@@ -33,9 +34,10 @@ class CameraDev
 {
 public:
     ~CameraDev() { close(); }
-    bool open(const std::string &dev, int w, int h, float exposure, bool simulate, int simKind);
+    bool open(const std::string &dev, int w, int h, float exposure, bool simulate, int simKind, float wb = -1);
     void close();
     void setExposure(float exposure); // -1 = auto; while running
+    void setWhiteBalance(float k);    // -1 = auto, else fixed K; while running
     bool isOpen() const { return running_; }
     bool frameAfter(uint32_t ms, Frame &out, int timeoutMs);
     bool latest(Frame &out);
@@ -53,6 +55,7 @@ private:
     std::string dev_;
     int w_ = 0, h_ = 0;
     float exposure_ = -1;
+    float wb_ = -1;
     bool sim_ = false;
     int simKind_ = 0; // 0 bottom, 1 top
     int fd_ = -1;
@@ -73,8 +76,10 @@ struct Overlay
         NONE,
         CIRCLE, // fiducial, nozzle tip: x, y, radius
         RECT,   // part on the nozzle, tape pocket: rect (rotated)
-        QUAD    // QR code: quad corners
+        QUAD,   // QR code: quad corners
+        POINTS  // board corners: quad[0 .. n-1]
     } kind = NONE;
+    int n = 0;
     float x = 0, y = 0, radius = 0;
     RotRect rect;
     Pt quad[4];
@@ -87,7 +92,7 @@ class Cameras
 {
 public:
     // (Re)open when the device or size changed
-    void configure(int cam, const std::string &dev, int w, int h, float exposure);
+    void configure(int cam, const std::string &dev, int w, int h, float exposure, float wb = -1);
     void setSimulation(bool on) { sim_ = on; }
     bool available(int cam);
     bool frameAfter(int cam, uint32_t ms, Frame &out, int timeoutMs = 2000);
@@ -99,7 +104,7 @@ public:
     // JPEG of the newest frame, scaled to maxWidth, optional crosshair at the nozzle / image centre.
     // With overlay, the last detection (setOverlay) is drawn while it is younger than OVERLAY_MS.
     std::string jpeg(int cam, int quality, int maxWidth, bool crosshair, float cx = -1, float cy = -1,
-                     bool overlay = true);
+                     bool overlay = true, const PictureView &view = PictureView());
     void setOverlay(int cam, const Overlay &o);
     // Draw the last detection into `rgb` (frame `f` scaled to w x h), if it is still fresh
     void drawOverlay(int cam, const Frame &f, std::vector<uint8_t> &rgb, int w, int h);
@@ -107,12 +112,21 @@ public:
     void closeAll();
     // Simulation: the top camera shows this text as a QR code ("" = the fiducial again)
     static void setSimQr(const std::string &text);
+    // Simulation: the bottom camera picture shifted (px), as if the head had moved
+    static void setSimShift(float x, float y);
+    static void setSimNozzleAngle(float deg); // simulated bottom camera: the part turns with the nozzle
+    // Simulation: a board (corners lower left, lower right, upper right, upper left in machine mm) on the
+    // worktop of the top camera picture; on = false: the fiducial again
+    static void setSimBoard(bool on, const float corners[4][2] = nullptr);
+    // Simulation: the top picture is centred on machine point (x, y), m = calibration matrix (px -> mm)
+    static void setSimTopView(float x, float y, const float m[4]);
 
 private:
     CameraDev dev_[2];
     std::string cfgDev_[2];
     int cfgW_[2] = {0, 0}, cfgH_[2] = {0, 0};
     float cfgExp_[2] = {-2, -2};
+    float cfgWb_[2] = {-2, -2};
     bool sim_ = false;
     std::mutex m_;
     Overlay overlay_[2];
@@ -120,6 +134,9 @@ private:
 };
 
 extern Cameras cams;
+
+// The picture as it is shown (turned, then mirrored); w and h swap at 90 / 270
+void applyView(std::vector<uint8_t> &rgb, int &w, int &h, const PictureView &v);
 
 // RGB from YUYV (for JPEGs); gray-only frames are expanded
 std::vector<uint8_t> frameRgb(const Frame &f, int w, int h);

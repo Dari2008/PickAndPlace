@@ -1,5 +1,7 @@
 // Settings from the catalog (SETTINGS): a group or search results, editors per kind, choice list
+#include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <cstdlib>
 #include "screens.h"
 
@@ -38,7 +40,45 @@ static std::string shown(const CatalogEntry &e)
     return e.unit.empty() || e.kind != "num" ? e.value : e.value + " " + e.unit;
 }
 
+static void editNumber(const CatalogEntry &e);
+
+// A machine X or Y position (mm, range of the whole machine): 0 = X, 1 = Y, -1 = something else
+static int positionAxis(const CatalogEntry &e)
+{
+    if (e.unit != "mm" || e.min > -500 || e.max < 1000)
+        return -1;
+    const std::string &k = e.key;
+    auto ends = [&](const char *s) { const size_t n = strlen(s); return k.size() >= n && k.compare(k.size() - n, n, s) == 0; };
+    if (ends("_x") || k.compare(0, 9, "nozzle_x_") == 0)
+        return 0;
+    if (ends("_y"))
+        return 1;
+    return -1;
+}
+
 void editSetting(const CatalogEntry &e)
+{
+    const int axis = e.kind == "bool" || e.kind == "choice" || e.kind == "text" ? -1 : positionAxis(e);
+    if (axis >= 0)
+    {
+        // type it in, or jog the nozzle holder there (stick, X / Y / Z buttons) and take its X or Y
+        const CatalogEntry c = e;
+        dialog.open(e.label, "Type it in, or jog the holder there:", axis ? "only its Y is saved." : "only its X is saved.",
+                    {{"Cancel", Kind::Normal, nullptr},
+                     {"Type in", Kind::Normal, [c] { editNumber(c); }},
+                     {"Jog there", Kind::Primary,
+                      [c, axis] {
+                          const std::string key = c.key;
+                          const int dec = std::max(2, std::min(c.decimals, 5));
+                          teachScreen.openXY(c.label, [key, dec, axis](float x, float y) { saveSetting(key, fmtNum(axis ? y : x, dec)); });
+                      }}},
+                    Icon::Move, th::ACCENT, 2);
+        return;
+    }
+    editNumber(e);
+}
+
+static void editNumber(const CatalogEntry &e)
 {
     if (e.kind == "bool")
     {
@@ -93,6 +133,36 @@ void SettingsGroupScreen::openGroup(const std::string &group)
     search_.clear();
     list_.reset();
     ui.push(this);
+    if (cam() >= 0)
+    {
+        cameraLights(cam());
+        applyCamera();
+    }
+}
+
+int SettingsGroupScreen::cam() const
+{
+    if (!search_.empty())
+        return -1;
+    return group_ == "Bottom camera" ? 0 : group_ == "Top camera" ? 1 : -1;
+}
+
+// CAM <name> INFO opens the camera with the settings as they are now (exposure, white balance, size)
+void SettingsGroupScreen::applyCamera() const
+{
+    ui.send(std::string("CAM ") + (cam() == 0 ? "bottom" : "top") + " INFO", nullptr, false);
+}
+
+void SettingsGroupScreen::leave()
+{
+    if (cam() >= 0)
+        cameraLights(-1);
+}
+
+void SettingsGroupScreen::resume()
+{
+    if (cam() >= 0)
+        applyCamera();
 }
 
 void SettingsGroupScreen::openSearch(const std::string &text)
@@ -126,6 +196,11 @@ void SettingsGroupScreen::draw(Gfx &g)
     const auto list = entries();
     if (search_.empty())
         g.titleBar(group_.c_str());
+    if (cam() >= 0)
+    {
+        // camera group: its live picture above the settings, to see each change
+        drawCameraPicture(g, cam(), 4, 27, 312, 100, px_);
+    }
     else
     {
         const std::string t = "\"" + search_ + "\"";
@@ -154,7 +229,7 @@ void SettingsGroupScreen::draw(Gfx &g)
         r.sub = search_.empty() ? "" : "try a shorter word, e.g. speed, nozzle, camera";
         rows.push_back(r);
     }
-    list_.draw(g, SG_ROWS, rows, 25, 38);
+    list_.draw(g, SG_ROWS, rows, cam() >= 0 ? 130 : 25, cam() >= 0 ? 36 : 38);
 }
 
 void SettingsGroupScreen::action(uint16_t id)

@@ -17,10 +17,18 @@ extern "C"
 namespace vision
 {
     // Open / reopen the cameras with the current settings
+    // Detection threshold of a camera: a grey level 1 ... 255, else automatic (-1). 0 (or 0.2) would take the whole
+    // picture as one blob and find nothing
+    static int threshOf(Cam c)
+    {
+        const float t = settings.cam[c].thresh;
+        return t >= 1 ? (int)t : -1;
+    }
+
     static void configure(Cam c)
     {
         const CamSettings &s = settings.cam[c];
-        cams.configure(c, s.dev, s.w, s.h, s.exposure);
+        cams.configure(c, s.dev, s.w, s.h, s.exposure, s.wb);
     }
 
     // Show what was found in the live picture (camera.h, Overlay)
@@ -153,7 +161,7 @@ namespace vision
         const float nx = settings.camBottomCenter[0] >= 0 ? settings.camBottomCenter[0] : f.gray.w / 2.0f;
         const float ny = settings.camBottomCenter[1] >= 0 ? settings.camBottomCenter[1] : f.gray.h / 2.0f;
         const float maxR = settings.visionMaxOffset * 2.0f / std::max(mmPerPx(m), 1e-4f);
-        const PartPx p = detectPart(f.gray, nx, ny, (int)settings.cam[BOTTOM].thresh, settings.camBottomInvert, maxR);
+        const PartPx p = detectPart(f.gray, nx, ny, threshOf(BOTTOM), settings.camBottomInvert, maxR);
         if (!p.ok)
         {
             r.error = p.error;
@@ -182,9 +190,9 @@ namespace vision
         const float *m = settings.cam[TOP].m;
         const float k = std::max(mmPerPx(m), 1e-4f);
         const float cx = f.gray.w / 2.0f, cy = f.gray.h / 2.0f;
-        Feature ft = pocket ? detectPocket(f.gray, cx, cy, settings.pocketSearch / k, (int)settings.cam[TOP].thresh)
+        Feature ft = pocket ? detectPocket(f.gray, cx, cy, settings.pocketSearch / k, threshOf(TOP))
                             : detectCircle(f.gray, cx, cy, settings.fidSearch / k, settings.fidDiameter / 2.0f / k,
-                                           (int)settings.cam[TOP].thresh);
+                                           threshOf(TOP));
         if (!ft.ok)
         {
             err = ft.error;
@@ -205,12 +213,43 @@ namespace vision
     }
 
     bool findFiducial(float &dx, float &dy, std::string &err) { return topFeature(false, dx, dy, err); }
+
+    bool findBoardCorners(float camX, float camY, std::vector<BoardCorner> &out, std::string &err)
+    {
+        out.clear();
+        configure(TOP);
+        const float *m = settings.cam[TOP].m;
+        Cameras::setSimTopView(camX, camY, m);
+        Frame f;
+        if (!cams.steadyFrame(TOP, f, 2500))
+        {
+            err = "top camera: " + (cams.error(TOP).empty() ? std::string("no picture") : cams.error(TOP));
+            return false;
+        }
+        std::vector<BoardCornerPx> px;
+        if (!detectBoardCorners(f.gray, m, px, err, f.yuyv.empty() ? nullptr : &f.yuyv)) // colour helps a lot
+            return false;
+        Overlay o;
+        o.kind = Overlay::POINTS;
+        o.ms = f.ms;
+        const float cx = f.gray.w / 2.0f, cy = f.gray.h / 2.0f;
+        for (const BoardCornerPx &c : px)
+        {
+            float dx, dy;
+            camPxToMm(m, settings.cam[TOP].k, f.gray.w, f.gray.h, c.x, c.y, cx, cy, dx, dy);
+            out.push_back({c.kind, camX + dx, camY + dy});
+            if (o.n < 4)
+                o.quad[o.n++] = {c.x, c.y};
+        }
+        cams.setOverlay(TOP, o);
+        return true;
+    }
     bool findPocket(float &dx, float &dy, std::string &err) { return topFeature(true, dx, dy, err); }
 
-    bool capture(Cam cam, const std::string &dataPath)
+    bool capture(Cam cam, const std::string &dataPath, bool asShown)
     {
         configure(cam);
-        const std::string jpg = cams.jpeg(cam, 85, 0, false, -1, -1, false);
+        const std::string jpg = cams.jpeg(cam, 85, 0, false, -1, -1, false, asShown ? settings.camView(cam) : PictureView());
         if (jpg.empty())
             return false;
         FILE *fp = fopen(sdfs_path(dataPath.c_str()).c_str(), "wb");

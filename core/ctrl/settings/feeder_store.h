@@ -9,6 +9,8 @@
  *     next = 2               next pocket to pick (1 = first)
  *     part = C1525           part ID (from the QR code)
  *     tag = F07              feeder ID from its QR code; auto detect matches feeders by it
+ *     type = ws2812          feeder design (feeder_types.h); with `dot` the pockets are calculated
+ *     dot = 350.20, 104.80   X, Y in mm: the nozzle on the feeder's reference dot
  *     pocket = 12.50, 40.00  X, Y in mm, one line per pocket, picked in order
  *
  * Only the list (number, name, part ID) is kept for all feeders; a feeder
@@ -23,6 +25,7 @@
 #define FEEDER_NAME_LEN 20
 #define FEEDER_PART_LEN 12
 #define FEEDER_TAG_LEN 31 // feeder ID from the QR code
+#define FEEDER_TYPE_LEN 15
 
 struct Pocket
 {
@@ -36,9 +39,13 @@ struct Feeder
     float feederPos; // mm, E1
     float advance;   // deg, E0 (when teeth = 0)
     uint8_t teeth;   // teeth per advance, 0 = use `advance`
+    float partHeight; // mm: the part's height; a job sets it down this much higher (the test place ignores it)
     uint8_t next;    // 1-based
     char part[FEEDER_PART_LEN + 1];
     char tag[FEEDER_TAG_LEN + 1]; // "" = no tag known
+    char type[FEEDER_TYPE_LEN + 1]; // "" = pockets taught by hand
+    bool hasDot;
+    float dot[2]; // the nozzle on the reference dot (machine X / Y)
     uint8_t pocketCount;
     Pocket pockets[MAX_POCKETS];
 };
@@ -76,6 +83,8 @@ public:
     // Feeder number without a tag whose feeder_pos is within `tolerance` of
     // `pos` (mm), or 0. Used when a feeder's tag can't be read.
     uint8_t findUntaggedNear(float pos, float tolerance);
+    // Feeder (tag or not) whose feeder_pos is nearest to `pos`, within `tolerance` mm, or 0
+    uint8_t findNear(float pos, float tolerance);
 
     // Copy the keys of a tag's text ("name = ..." lines) into `f`:
     // name, part, advance. Lines may also be separated by ';'.
@@ -85,8 +94,16 @@ public:
     static void applyQr(Feeder &f, const char *text);
     static void qrId(const char *text, char *id); // id: FEEDER_TAG_LEN + 1 bytes
 
+    // Feeder with a type and a dot: pockets from the type (all open in the window), next = 1, teeth = pockets x
+    // the type's teeth per pocket. False (nothing changed) without both.
+    static bool applyType(Feeder &f);
+
     // Degrees E0 turns per advance: teeth x 360 / feeder_wheel_teeth, or `advance` without teeth
     static float advanceDeg(const Feeder &f);
+    // What E0 is told to turn per advance: advanceDeg + feeder_extra_deg (motor degrees, through the gears)
+    static float moveDeg(const Feeder &f);
+    // Motor degrees per feed wheel degree: motor 17T -> 12T|18T -> 15T -> 20T -> 24T idler -> 40T (feeder.py)
+    static constexpr float E0_GEAR = (12.0f / 17) * (15.0f / 18) * (20.0f / 15) * (40.0f / 20);
 
     // "/feeders/feederNN.txt"
     static void path(uint8_t num, char *buf);

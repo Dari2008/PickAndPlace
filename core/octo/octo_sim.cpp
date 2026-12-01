@@ -46,6 +46,8 @@ double SimTransport::now() const
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+std::vector<std::array<float, 3>> *SimTransport::moveLog = nullptr;
+
 bool SimTransport::open()
 {
     out_.clear();
@@ -119,17 +121,18 @@ std::string SimTransport::statusLine(const char *type) const
     char b[512];
     snprintf(b, sizeof(b),
              "%s state=%s x=%.3f y=%.3f z=%.3f e0=%.2f e1=%.3f rot=%.2f paste=%.3f x2=%.2f homed=%d e1_homed=%d busy=%d "
-             "alarm=%d motors=%d pump=%d pump_used=%d valve=%d cam_fan=%d box_fan=%d pi_fan=%d light_top=%d light_bottom=%d in=0",
+             "alarm=%d motors=%d pump=%d pump_used=%d valve=%d cam_fan=%d box_fan=%d pi_fan=%d light_top=%d light_bottom=%d in=0%s",
              type, alarm_ ? "alarm" : (homeDoneAt_ > 0 ? "homing" : (busy() ? "moving" : "idle")), p[OX], p[OY], p[OZ],
              p[OE0], p[OE1], p[OROT], p[OPASTE], p[OS], homed_, e1Homed_, busy(), alarm_, motors_,
              outputs_.count("pump") ? outputs_.at("pump") : 0, pumpUsed() ? 1 : 0, outputs_.count("valve") ? outputs_.at("valve") : 0,
-             set_.count("cam_fan") ? atoi(set_.at("cam_fan").c_str()) : 50,
+             outputs_.count("light_bottom") && outputs_.at("light_bottom") > 0 ? 0
+                 : (outputs_.count("light_top_cmd") ? outputs_.at("light_top_cmd") : 100), // FAN2: second head light, like the top light
              set_.count("box_fan") ? atoi(set_.at("box_fan").c_str()) : 100,
              set_.count("pi_fan") ? atoi(set_.at("pi_fan").c_str()) : 100,
              outputs_.count("light_bottom") && outputs_.at("light_bottom") > 0
                  ? 0
                  : (outputs_.count("light_top_cmd") ? outputs_.at("light_top_cmd") : 100), // always on, dark with the bottom light
-             outputs_.count("light_bottom") ? outputs_.at("light_bottom") : 0);
+             outputs_.count("light_bottom") ? outputs_.at("light_bottom") : 0, settings.loadcell ? " load=0.0" : "");
     return b;
 }
 
@@ -186,12 +189,18 @@ void SimTransport::handle(const std::string &line)
             {
                 t[a] = rel ? t[a] + v : v;
                 any = true;
+                // like the board: once homed a jog stops at the edge
+                const char *travel = a == OX ? "travel_x" : a == OY ? "travel_y" : nullptr;
+                if (rel && homed_ && travel && set_.count(travel))
+                    t[a] = std::min(std::max(t[a], 0.0f), (float)atof(set_.at(travel).c_str()));
             }
         float speed = 30;
         kv(w, "speed", speed);
         if (!any)
             return error("usage: MOVE x= y= z= ...");
         queueMove(t, speed);
+        if (moveLog)
+            moveLog->push_back({t[OX], t[OY], t[OZ]});
         return ok();
     }
     if (cmd("E1") || cmd("E0") || cmd("ROTATE") || cmd("PASTE"))
@@ -250,7 +259,12 @@ void SimTransport::handle(const std::string &line)
         if (w.size() == 1 || is(w, 1, "E1") || is(w, 2, "E1") || is(w, 1, "ALL"))
             e1Homed_ = true;
         pos_[OX] = pos_[OY] = 0;
-        pos_[OE1] = 0;
+        {
+            // e1_home_dir +1: the gantry homes at travel_e1
+            auto d = set_.find("e1_home_dir"), tr = set_.find("travel_e1");
+            const bool far = d != set_.end() && atof(d->second.c_str()) >= 0;
+            pos_[OE1] = far ? (tr != set_.end() ? (float)atof(tr->second.c_str()) : 500.0f) : 0.0f;
+        }
         segs_.clear();
         return;
     }
@@ -261,7 +275,8 @@ void SimTransport::handle(const std::string &line)
         if (kv(w, "z", to))
         {
             // Load cell: contact where the nozzle tip meets the pad (only over the pad)
-            const float reach = settings.headReach[1] + Nozzles::simTipDz(nozzles.mounted());
+            // the real worktop of the simulation: 10 mm below level, plus the simulated nozzle's own length
+            const float reach = 10.0f + Nozzles::simTipDz(nozzles.mounted());
             const float contact = settings.loadcellHeight - reach;
             const bool over = fabsf(t[OX] - settings.loadcellPos[0]) < 3 && fabsf(t[OY] - settings.loadcellPos[1]) < 3;
             const float from = t[OZ];
@@ -269,6 +284,13 @@ void SimTransport::handle(const std::string &line)
             probeFound_ = over && settings.loadcell && contact < from && contact >= to;
             // Stops a little past the contact at speed (one sample at 80 /s), like the real cell
             probeHit_ = probeFound_ ? contact - speed * 0.004f : to;
+            if (to > from) // paste tip: reaches 9.3 mm from level in the simulation
+            {
+                const float c1 = 9.3f - settings.loadcellHeight;
+                probeFound_ = settings.loadcell && fabsf(t[OX] + settings.head1Offset[0] - settings.loadcellPos[0]) < 3 &&
+                              fabsf(t[OY] + settings.head1Offset[1] - settings.loadcellPos[1]) < 3 && c1 > from && c1 <= to;
+                probeHit_ = probeFound_ ? c1 + speed * 0.004f : to;
+            }
             t[OZ] = probeHit_;
             queueMove(t, speed * 20);
             probeDoneAt_ = segs_.back().t1;
@@ -279,12 +301,12 @@ void SimTransport::handle(const std::string &line)
         const float from = t[OE1];
         probeFound_ = false;
         probeHit_ = to;
-        for (float f : feeders_)
-            if (f > from + 0.5f && f <= to)
+        for (float f : feeders_) // the nearest feeder in the probe's direction
+            if (to >= from ? (f > from + 0.5f && f <= to && (!probeFound_ || f < probeHit_))
+                           : (f < from - 0.5f && f >= to && (!probeFound_ || f > probeHit_)))
             {
                 probeHit_ = f;
                 probeFound_ = true;
-                break;
             }
         t[OE1] = probeHit_;
         queueMove(t, speed * 20); // the simulation runs 20 x faster than real scanning
@@ -318,6 +340,9 @@ void SimTransport::handle(const std::string &line)
     }
     if (cmd("HALT") || cmd("ESTOP"))
     {
+        if (probeDoneAt_ > 0 || homeDoneAt_ > 0) // the board answers the blocking command first
+            error("aborted");
+        homeDoneAt_ = -1;
         float p[OCTO_AXES];
         position(p);
         memcpy(pos_, p, sizeof(pos_));
@@ -338,7 +363,8 @@ void SimTransport::handle(const std::string &line)
     }
     if (cmd("SENSORS"))
     {
-        out(std::string("sensors x_min=0 x2_min=0 z_flag=0 z_max=0 feeder=0 estop=0 e1_home=0 y_min=0 noz_ok=1") +
+        advance();
+        out(std::string("sensors x_min=0 x2_min=0 z_flag=") + (pos_[OZ] < -0.01f ? "1" : "0") + " z_max=0 feeder=0 estop=0 e1_home=0 y_min=0 noz_ok=1" +
             (settings.loadcell ? " lc=1 load=0.0" : " lc=0"));
         return ok();
     }
@@ -442,7 +468,7 @@ void SimTransport::handle(const std::string &line)
     }
     if (cmd("OUTPUTS"))
     {
-        out("outputs pump=0 valve=0 light_bottom=0 light_top=0 cam_fan=50 box_fan=100 pi_fan=100");
+        out("outputs pump=0 valve=0 light_bottom=0 light_top=0 light_top2=0 box_fan=100 pi_fan=100");
         return ok();
     }
     if (cmd("GET"))
@@ -483,8 +509,16 @@ void SimTransport::handle(const std::string &line)
     }
     if (cmd("TMC"))
     {
+        static std::string boost[OCTO_AXES];
+        if (w.size() > 3 && w[1] == "BOOST")
+        {
+            for (int a = 0; a < OCTO_AXES; a++)
+                if (strcasecmp(OCTO_AXIS_NAME[a], w[2].c_str()) == 0)
+                    boost[a] = w[3] == "0" ? "" : w[3];
+            return ok();
+        }
         for (int a = 0; a < OCTO_AXES; a++)
-            out(std::string("tmc axis=") + OCTO_AXIS_NAME[a] + " ok=1 configured=1 version=33 cur=600 ms=16 sg=200");
+            out(std::string("tmc axis=") + OCTO_AXIS_NAME[a] + " ok=1 configured=1 version=33 cur=" + (boost[a].empty() ? std::string("600") : boost[a]) + " ms=16 sg=200");
         return ok();
     }
     error("unknown command " + c);
@@ -504,9 +538,11 @@ bool SimTransport::readLine(std::string &line, int timeoutMs, bool &broken)
     {
         probeDoneAt_ = -1;
         advance();
-        char b[64];
-        if (probeAxis_ == OZ)
-            snprintf(b, sizeof(b), "probe hit=%d z=%.3f g=%.1f", probeFound_ ? 1 : 0, pos_[OZ], probeFound_ ? 35.0 : 0.0);
+        char b[128];
+        if (probeAxis_ == OZ && probeFound_) // first touch z0 = where it stopped (stiff simulated tip)
+            snprintf(b, sizeof(b), "probe hit=1 z=%.3f g=35.0 z0=%.3f samples=40", pos_[OZ], pos_[OZ]);
+        else if (probeAxis_ == OZ)
+            snprintf(b, sizeof(b), "probe hit=0 z=%.3f g=0.0", pos_[OZ]);
         else
             snprintf(b, sizeof(b), "probe hit=%d e1=%.3f", probeFound_ ? 1 : 0, pos_[OE1]);
         out(b);

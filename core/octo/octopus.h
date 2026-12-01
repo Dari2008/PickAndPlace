@@ -55,6 +55,8 @@ struct OctoStatus
     int pump = 0, camFan = 0, boxFan = 0, piFan = 0, lightTop = 0, lightBottom = 0; // fans: always on (cam_fan / box_fan / pi_fan)
     bool valve = false;
     unsigned inputs = 0;  // bit n = DIAGn hit
+    float load = 0;       // load cell force, g (loadOk: in the status line; firmware from 26 Nov 2026)
+    bool loadOk = false;
     unsigned nozzleInputs = 0; // bit n = nozzle slot n+1 sensor signal HIGH (raw, tool changer board on the TFT header)
     uint32_t rxMs = 0;    // millis() when received
     uint64_t seq = 0;     // counts received status lines
@@ -98,6 +100,13 @@ public:
     // instead: the board always gets the newest stick speed, never a backlog of old ones.
     void postJog(const std::string &line);
 
+    // Sees every line before it is queued (call / send / post / postJog; jog = posted): may change it, or refuse it
+    // with an error. rejected: a line the board answered with an error. Set once, before start().
+    void setGuard(std::function<bool(std::string &line, std::string &err, bool jog)> guard, std::function<void(const std::string &)> rejected)
+    {
+        guard_ = guard, rejected_ = rejected;
+    }
+
     OctoStatus status();
     void onEvent(std::function<void(const Record &)> fn);
 
@@ -128,6 +137,8 @@ private:
     void pump(); // send the next request if none is on the wire
     void finishHead(bool ok, const std::string &error, bool timeout, bool offline);
 
+    std::function<bool(std::string &, std::string &, bool)> guard_;
+    std::function<void(const std::string &)> rejected_;
     std::unique_ptr<OctoTransport> tx_;
     std::thread thread_;
     std::atomic<bool> running_{false};

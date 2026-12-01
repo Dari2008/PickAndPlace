@@ -1,4 +1,5 @@
 #include "feeder_store.h"
+#include "feeder_types.h"
 #include "general_settings.h"
 #include "storage.h"
 
@@ -137,6 +138,8 @@ static void onFeederKey(const char *key, const char *value, void *ctx)
         f.advance = atof(value);
     else if (!strcmp_P(key, PSTR("teeth")))
         f.teeth = constrain(atoi(value), 0, 255);
+    else if (!strcmp_P(key, PSTR("part_height")))
+        f.partHeight = constrain((float)atof(value), 0.0f, 50.0f);
     else if (!strcmp_P(key, PSTR("next")))
         f.next = constrain(atoi(value), 1, 255);
     else if (!strcmp_P(key, PSTR("part")))
@@ -148,6 +151,20 @@ static void onFeederKey(const char *key, const char *value, void *ctx)
     {
         strncpy(f.tag, value, FEEDER_TAG_LEN);
         f.tag[FEEDER_TAG_LEN] = '\0';
+    }
+    else if (!strcmp_P(key, PSTR("type")))
+    {
+        strncpy(f.type, value, FEEDER_TYPE_LEN);
+        f.type[FEEDER_TYPE_LEN] = '\0';
+    }
+    else if (!strcmp_P(key, PSTR("dot")))
+    {
+        char *end;
+        f.dot[0] = strtod(value, &end);
+        while (*end == ' ' || *end == ',' || *end == ';')
+            end++;
+        f.dot[1] = atof(end);
+        f.hasDot = true;
     }
     else if (!strcmp_P(key, PSTR("pocket")) && f.pocketCount < MAX_POCKETS)
     {
@@ -168,8 +185,11 @@ bool FeederStore::load(uint8_t num, Feeder &f)
     f.feederPos = 0.0f;
     f.advance = 0.0f;
     f.teeth = 0;
+    f.partHeight = 0.0f;
     f.next = 1;
-    f.part[0] = f.tag[0] = '\0';
+    f.part[0] = f.tag[0] = f.type[0] = '\0';
+    f.hasDot = false;
+    f.dot[0] = f.dot[1] = 0.0f;
     f.pocketCount = 0;
     char p[24];
     path(num, p);
@@ -199,6 +219,8 @@ bool FeederStore::save(const Feeder &f)
     file.println(f.advance, 2);
     file.print(F("next = "));
     file.println(f.next);
+    file.print(F("part_height = "));
+    file.println(f.partHeight, 2);
     if (f.part[0])
     {
         file.print(F("part = "));
@@ -208,6 +230,18 @@ bool FeederStore::save(const Feeder &f)
     {
         file.print(F("tag = "));
         file.println(f.tag);
+    }
+    if (f.type[0])
+    {
+        file.print(F("type = "));
+        file.println(f.type);
+    }
+    if (f.hasDot)
+    {
+        file.print(F("dot = "));
+        file.print(f.dot[0], 2);
+        file.print(F(", "));
+        file.println(f.dot[1], 2);
     }
     for (uint8_t i = 0; i < f.pocketCount; i++)
     {
@@ -257,13 +291,28 @@ int16_t FeederStore::add()
     f.feederPos = 0.0f;
     f.advance = 0.0f;
     f.teeth = 0;
+    f.partHeight = 0.0f;
     f.next = 1;
-    f.part[0] = f.tag[0] = '\0';
+    f.part[0] = f.tag[0] = f.type[0] = '\0';
+    f.hasDot = false;
+    f.dot[0] = f.dot[1] = 0.0f;
     f.pocketCount = 0;
     if (!save(f))
         return -1;
     scan();
     return num;
+}
+
+bool FeederStore::applyType(Feeder &f)
+{
+    const FeederType *t = feederTypes::find(f.type);
+    if (!t || !f.hasDot)
+        return false;
+    f.pocketCount = feederTypes::pockets(*t, f.dot[0], f.dot[1], f.pockets, MAX_POCKETS);
+    f.next = 1;
+    const unsigned teeth = (unsigned)f.pocketCount * t->teethPerPocket;
+    f.teeth = (uint8_t)(teeth > 255 ? 255 : teeth);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -313,6 +362,17 @@ uint8_t FeederStore::findUntaggedNear(float pos, float tolerance)
         if (readMatchInfo(list_[i].num, m) && !m.tag[0] && fabsf(m.pos - pos) <= tolerance)
             return list_[i].num;
     return 0;
+}
+
+uint8_t FeederStore::findNear(float pos, float tolerance)
+{
+    MatchInfo m;
+    uint8_t best = 0;
+    float bestD = tolerance;
+    for (uint8_t i = 0; i < count_; i++)
+        if (readMatchInfo(list_[i].num, m) && fabsf(m.pos - pos) <= bestD)
+            bestD = fabsf(m.pos - pos), best = list_[i].num;
+    return best;
 }
 
 static char *trimSpaces(char *s)
@@ -365,6 +425,11 @@ float FeederStore::advanceDeg(const Feeder &f)
         return f.advance;
     const float wheel = settings.feederWheelTeeth ? settings.feederWheelTeeth : 20;
     return f.teeth * 360.0f / wheel;
+}
+
+float FeederStore::moveDeg(const Feeder &f)
+{
+    return advanceDeg(f) + settings.feederExtraDeg / E0_GEAR;
 }
 
 void FeederStore::qrId(const char *text, char *id)

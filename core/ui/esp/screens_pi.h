@@ -29,7 +29,7 @@ public:
     void action(uint16_t id) override;
     bool press() override;
     void leave() override { cameraLights(-1); }
-    void tick() override { stickJog(-1); }
+    void tick() override { stickJogXYZ(); }
     bool usesStick() const override { return true; }
     uint16_t defaultFocus() const override { return 1; }
     uint8_t animRects(Rect *r) const override
@@ -40,8 +40,8 @@ public:
     uint16_t animMs() const override { return 120; }
     uint8_t liveRects(Rect *r) const override
     {
-        r[0] = {0, 190, 320, 36}; // result / position line
-        r[1] = {220, 25, 100, 160}; // light button
+        r[0] = {0, 188, 216, 38}; // result / position line
+        r[1] = {220, 25, 100, 176}; // buttons
         return 2;
     }
 
@@ -92,10 +92,8 @@ public:
     void resume() override { ui.redraw(); }
     void draw(Gfx &g) override;
     void action(uint16_t id) override;
-    void tick() override;
+    void tick() override { stickJogXYZ(); }
     bool usesStick() const override { return true; }
-    bool press() override;
-    bool hold() override;
     uint8_t liveRects(Rect *r) const override;
     static int steps();
 
@@ -105,7 +103,6 @@ private:
     std::string liveLine() const;
     int step_ = 0, axis_ = 0;
     float measured_ = 100; // steps per mm: what the ruler says
-    bool zJogged_ = false; // the stick moved Z during this button press: the press itself does nothing
 };
 
 // Calibration -> Nozzle sensor order: trigger the slots in order, each one's sensor bit is learned
@@ -123,6 +120,7 @@ private:
     bool waiting_ = false, active_ = false, done_ = false, two_ = false, failed_ = false;
     int next_ = 0, count_ = 0;
     std::string bits_;
+    int changed_ = 0, noisy_ = 0; // bit masks
 };
 
 class VacuumScreen : public Screen
@@ -190,11 +188,20 @@ public:
     void action(uint16_t id) override;
     void drag(int dy) override { list_.dragBy(dy); }
     void tick() override;
+    uint8_t animRects(Rect *r) const override
+    {
+        if (!touching_)
+            return 0;
+        r[0] = {160, 0, 160, 24}; // the force in the title bar
+        return 1;
+    }
+    uint16_t animMs() const override { return 100; }
 
 private:
     void poll();
     void change(int slot);
     void touch();
+    bool touching_ = false;
     ListView list_;
     std::vector<Slot> slots_;
     int mounted_ = 0;
@@ -211,10 +218,23 @@ public:
     void draw(Gfx &g) override;
     void action(uint16_t id) override;
     void drag(int dy) override { list_.dragBy(dy); }
+    void leave() override;
+    void resume() override; // back from an editor: the camera takes the new value at once
+    uint8_t animRects(Rect *r) const override
+    {
+        if (cam() < 0)
+            return 0;
+        r[0] = {0, 25, 320, 104}; // the live picture
+        return 1;
+    }
+    uint16_t animMs() const override { return 120; }
 
 private:
     std::vector<CatalogEntry> entries() const;
+    int cam() const; // camera group: 0 bottom, 1 top; else -1
+    void applyCamera() const;
     std::string group_, search_;
+    std::vector<uint16_t> px_;
     ListView list_;
 };
 

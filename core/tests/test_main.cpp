@@ -1,6 +1,8 @@
 // pap-core tests, no hardware: make test
 //   unit: settings, .pap checking, image detection, calibration maths
 //   end to end: a whole job against the simulated Octopus, cameras and vacuum sensor
+#include <array>
+#include <atomic>
 #include <Arduino.h>
 #include <cmath>
 #include <cstdio>
@@ -13,9 +15,12 @@
 #include <unistd.h>
 #include <vector>
 
+#include "../ctrl/board_locate.h"
+#include "../octo/octo_sim.h"
 #include "../ctrl/feeder_scan.h"
 #include "../ctrl/mosfets.h"
 #include "../ctrl/nozzles.h"
+#include "../ctrl/keepout.h"
 #include "../ctrl/job/runner.h"
 #include "../ctrl/protocol/commands.h"
 #include "../ctrl/protocol/ports.h"
@@ -48,8 +53,16 @@ static int g_failed = 0, g_checks = 0;
 #define CHECK_NEAR(a, b, tol) CHECK(std::fabs((double)(a) - (double)(b)) <= (tol))
 
 // The runner calls service() while it waits (main.cpp has the real one)
+static std::function<void()> g_onLocate; // a job waits in LOCATE_BOARD: what the operator does (once)
+
 void service()
 {
+    if (runner.state() == RUN_LOCATE && g_onLocate)
+    {
+        auto f = g_onLocate;
+        g_onLocate = nullptr;
+        f();
+    }
     if (octo.initPending() && octo.connected())
     {
         octo.initDone();
@@ -94,7 +107,14 @@ static std::vector<std::string> cmd(const std::string &line, int timeoutMs = 200
     return out;
 }
 
-static bool lastOk(const std::vector<std::string> &v) { return !v.empty() && v.back() == "ok"; }
+// PAP_TEST_ERRORS=1: print every refused command (some are expected)
+static bool lastOk(const std::vector<std::string> &v)
+{
+    const bool ok = !v.empty() && v.back() == "ok";
+    if (!ok && getenv("PAP_TEST_ERRORS"))
+        std::cerr << "    E " << (v.empty() ? "no answer" : v.back()) << std::endl;
+    return ok;
+}
 
 static void writeFile(const std::string &path, const std::string &text)
 {
@@ -207,6 +227,227 @@ static void testDetectFeatures()
     CHECK(pk.ok);
     CHECK_NEAR(pk.x, 300, 1.0);
     CHECK_NEAR(pk.y, 250, 1.0);
+}
+
+// Board corners in drawn pictures: left end of a long board, bright on dark and dark on bright
+static void testBoardDetect()
+{
+    for (int dark = 0; dark < 2; dark++)
+        for (int flip = 0; flip < 2; flip++)
+        {
+            Gray g(640, 480, dark ? 200 : 40);
+            fillRotRect(g, 520, 240, 640, 300, 3, dark ? 60 : 170); // left end in the picture, right end outside
+            // flip: picture Y down = machine Y down (else machine Y up, as usual for a camera looking down)
+            const float m[4] = {0.05f, 0, 0, flip ? 0.05f : -0.05f};
+            std::vector<BoardCornerPx> c;
+            std::string err;
+            CHECK(detectBoardCorners(g, m, c, err));
+            CHECK(c.size() == 2);
+            const BoardCornerPx *ll = nullptr, *ul = nullptr;
+            for (const auto &k : c)
+                if (k.kind == 0)
+                    ll = &k;
+                else if (k.kind == 3)
+                    ul = &k;
+            CHECK(ll && ul);
+            if (!ll || !ul)
+                continue;
+            CHECK(flip ? ll->y < ul->y : ll->y > ul->y); // lower = smaller machine Y
+            CHECK_NEAR(hypotf(ll->x - ul->x, ll->y - ul->y), 300, 1.5); // the short edge
+            CHECK(ll->x > 190 && ll->x < 230 && ul->x > 190 && ul->x < 230);
+        }
+    Gray none(640, 480, 90);
+    std::vector<BoardCornerPx> c;
+    std::string err;
+    const float m[4] = {0.05f, 0, 0, -0.05f};
+    CHECK(!detectBoardCorners(none, m, c, err));
+    // White paper, uneven light (dark top left, bright right) and a few specks: no corner anywhere
+    Gray paper(640, 360, 0);
+    for (int y = 0; y < paper.h; y++)
+        for (int x = 0; x < paper.w; x++)
+        {
+            const float v = 110 + 90.0f * x / paper.w + 40.0f * y / paper.h - 30.0f * hypotf(x / 640.0f, y / 360.0f);
+            paper.px[y * paper.w + x] = (uint8_t)std::max(0.0f, std::min(255.0f, v));
+        }
+    for (int k = 0; k < 5; k++)
+        fillRotRect(paper, 100 + k * 110, 60 + k * 50, 6, 3, 30, 40);
+    CHECK(!detectBoardCorners(paper, m, c, err));
+    // Dark board on that paper, with bright silkscreen / pads on it, one corner in the picture
+    fillRotRect(paper, 520, 260, 400, 260, 2, 45);
+    for (int k = 0; k < 6; k++)
+        fillRotRect(paper, 380 + k * 40, 220 + (k % 2) * 40, 14, 8, 2, 200);
+    fillRotRect(paper, 330, 200, 4, 4, 0, 210); // pad right at the edge
+    c.clear();
+    CHECK(detectBoardCorners(paper, m, c, err));
+    CHECK(c.size() == 1);
+    if (c.size() == 1)
+    {
+        // the board's upper left corner (picture y down = machine y down here: m11 < 0 -> up is -y)
+        CHECK(c[0].kind == 3);
+        const float a2 = 2 * 3.14159265f / 180;
+        const float ex = 520 + cosf(a2) * -200 - sinf(a2) * -130, ey = 260 + sinf(a2) * -200 + cosf(a2) * -130;
+        CHECK_NEAR(c[0].x, ex, 2.0);
+        CHECK_NEAR(c[0].y, ey, 2.0);
+    }
+    // Colour frame like the real one: pinkish paper from shadow (Y 75) to light (Y 215), a nearly black green
+    // board turned 2 deg with a notch between two tabs at its lower end, its grey side face showing on the left
+    {
+        const int W = 640, H = 360;
+        const float a2 = 2 * 3.14159265f / 180, cs = cosf(a2), sn = sinf(a2);
+        Gray top(W, H, 0), side(W, H, 0);
+        fillRotRect(top, 330, 130, 170, 300, 2, 1);
+        fillRotRect(top, 330 - 138 * sn, 130 + 138 * cs, 100, 25, 2, 0); // the notch
+        fillRotRect(side, 322, 130, 170, 300, 2, 1);                      // side face, 8 px further left
+        Gray luma(W, H);
+        std::vector<uint8_t> yuyv((size_t)W * H * 2);
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+            {
+                int Y = (int)(75 + 140.0f * x / W), U = -4, V = 5; // paper
+                if (top.at(x, y))
+                    Y = 25, U = -5, V = -20;
+                else if (side.at(x, y))
+                    Y = 14, U = -1, V = 0;
+                luma.at(x, y) = (uint8_t)Y;
+                const size_t i = ((size_t)y * W + (x & ~1)) * 2;
+                yuyv[i + ((x & 1) ? 2 : 0)] = (uint8_t)Y;
+                if (!(x & 1))
+                    yuyv[i + 1] = (uint8_t)(U + 128), yuyv[i + 3] = (uint8_t)(V + 128);
+            }
+        c.clear();
+        CHECK(detectBoardCorners(luma, m, c, err, &yuyv));
+        CHECK(c.size() == 2);
+        for (const auto &k : c)
+        {
+            const float lx = k.kind == 0 ? -85.0f : 85.0f; // LL / LR of the top face
+            const float ex = 330 + lx * cs - 150 * sn, ey = 130 + lx * sn + 150 * cs;
+            CHECK(k.kind == 0 || k.kind == 1);
+            CHECK_NEAR(k.x, ex, 1.5);
+            CHECK_NEAR(k.y, ey, 1.5);
+        }
+    }
+    // the whole board in the middle of the worktop: four corners at once
+    Gray all(640, 480, 40);
+    fillRotRect(all, 320, 240, 300, 200, -2, 170);
+    CHECK(detectBoardCorners(all, m, c, err));
+    CHECK(c.size() == 4);
+    // a fitted rectangle from four corners: turned 1.5 degrees, 40 x 10 mm, lower left at (120, 80)
+    const float a = 1.5f * 3.14159265f / 180;
+    float k4[4][2];
+    const float S[4][2] = {{0, 0}, {40, 0}, {40, 10}, {0, 10}};
+    for (int i = 0; i < 4; i++)
+        k4[i][0] = 120 + cosf(a) * S[i][0] - sinf(a) * S[i][1], k4[i][1] = 80 + sinf(a) * S[i][0] + cosf(a) * S[i][1];
+    BoardFit f = fitBoard(k4);
+    CHECK(f.ok);
+    CHECK_NEAR(f.x, 120, 1e-3);
+    CHECK_NEAR(f.y, 80, 1e-3);
+    CHECK_NEAR(f.angle, 1.5, 1e-3);
+    CHECK_NEAR(f.w, 40, 1e-3);
+    CHECK_NEAR(f.h, 10, 1e-3);
+    k4[2][0] += 3; // one corner wrong
+    CHECK(!fitBoard(k4).ok);
+}
+
+// The board in the simulated top camera: photographed at both ends (BOARD), then in a job (LOCATE_BOARD)
+static void testBoardLocate()
+{
+    CHECK(lastOk(cmd("HOME", 60000)));
+    for (const char *c : {"SET cam_top_m00 0.02", "SET cam_top_m01 0", "SET cam_top_m10 0", "SET cam_top_m11 -0.02", "SET cam_top_k1 0",
+                          "SET cam_top_k2 0", "SET cam_top_off_x 30", "SET cam_top_off_y 5", "SET cam_settle_ms 20"})
+        CHECK(lastOk(cmd(c)));
+    const float a = 1.2f * 3.14159265f / 180, x0 = 120, y0 = 80, W = 40, H = 10;
+    float corners[4][2];
+    const float S[4][2] = {{0, 0}, {W, 0}, {W, H}, {0, H}};
+    for (int i = 0; i < 4; i++)
+        corners[i][0] = x0 + cosf(a) * S[i][0] - sinf(a) * S[i][1], corners[i][1] = y0 + sinf(a) * S[i][0] + cosf(a) * S[i][1];
+    Cameras::setSimBoard(true, corners);
+    // camera centre over board point (bx, by): the head is cam_top_off away
+    auto headOver = [&](float bx, float by, char *line, size_t n) {
+        const float mx = x0 + cosf(a) * bx - sinf(a) * by, my = y0 + sinf(a) * bx + cosf(a) * by;
+        snprintf(line, n, "MOVE x=%.3f y=%.3f", mx - 30, my - 5);
+    };
+    char line[96];
+    CHECK(lastOk(cmd("BOARD CLEAR")));
+    CHECK(!lastOk(cmd("BOARD DONE"))); // no corners yet
+    headOver(3, 5, line, sizeof(line));
+    CHECK(lastOk(cmd(line)));
+    auto r = cmd("BOARD SHOT", 20000);
+    CHECK(lastOk(r));
+    std::string found;
+    for (auto &l : r)
+        if (l.compare(0, 4, "shot") == 0)
+            found = Record::parse(l).str("found");
+    CHECK(found == "LL,UL");
+    headOver(37, 5, line, sizeof(line));
+    CHECK(lastOk(cmd(line)));
+    CHECK(lastOk(cmd("BOARD SHOT", 20000)));
+    r = cmd("BOARD DONE");
+    CHECK(lastOk(r));
+    for (auto &l : r)
+        if (l.compare(0, 3, "fit") == 0)
+        {
+            const Record f = Record::parse(l);
+            CHECK(f.flag("ok"));
+            CHECK_NEAR(f.num("x"), x0, 0.05);
+            CHECK_NEAR(f.num("y"), y0, 0.05);
+            CHECK_NEAR(f.num("angle"), 1.2, 0.1);
+            CHECK_NEAR(f.num("w"), W, 0.08);
+            CHECK_NEAR(f.num("h"), H, 0.08);
+        }
+
+    // In a job: LOCATE_BOARD waits, the operator photographs both ends, then the job goes on with the board
+    // where it really lies (origin in the file is 3 mm off and not turned)
+    writeFile("/jobs/loc.pap", "[job]\nname = loc\nrun_before = find\n[board]\norigin = 117, 82\n[feeders]\n"
+                               "[func find]\nLOCATE_BOARD\nMOVE X10 Y5 Z5\n");
+    CHECK(lastOk(cmd("CHECK /jobs/loc.pap")));
+    writeFile("/jobs/loc-abs.pap", "[job]\nname = abs\nrun_before = find\n[board]\ncoords = absolute\n[feeders]\n"
+                                   "[func find]\nLOCATE_BOARD\nMOVE X10 Y5 Z5\n");
+    CHECK(!lastOk(cmd("CHECK /jobs/loc-abs.pap"))); // LOCATE_BOARD needs relative positions
+    writeFile("/jobs/abs.pap", "[job]\nname = abs\n[board]\ncoords = absolute\n[feeders]\n");
+    CHECK(lastOk(cmd("CHECK /jobs/abs.pap"))); // no origin needed
+    bool asked = false, jogged = false;
+    g_onLocate = [&] {
+        asked = true;
+        // jogging works while it waits
+        jogged = lastOk(cmd("JOG x=1"));
+        boardLocator.clear();
+        int got = 0;
+        std::string err;
+        for (float bx : {3.0f, 37.0f})
+        {
+            headOver(bx, 5, line, sizeof(line));
+            octo.call(line, 20000);
+            octo.call("WAIT", 60000);
+            CHECK(boardLocator.shot(got, err));
+        }
+        runner.boardFound(boardLocator.fit());
+    };
+    CHECK(lastOk(cmd("RUN /jobs/loc.pap")));
+    const uint32_t t0 = millis();
+    while ((runner.active() || runner.state() == RUN_STARTING) && millis() - t0 < 120000)
+    {
+        service();
+        runner.update();
+    }
+    CHECK(asked);
+    CHECK(jogged);
+    CHECK(runner.state() == RUN_DONE);
+    // board (10, 5) -> machine, the board as it really lies
+    for (uint32_t t1 = millis(); motion.isBusy() && millis() - t1 < 30000;) // the last move of the job may still run
+        service();
+    octo.call("WAIT", 60000);
+    const OctoReply pos = octo.call("POS");
+    const Record *p = pos.first("pos");
+    CHECK(p);
+    if (p)
+    {
+        CHECK_NEAR(p->num("x"), x0 + cosf(a) * 10 - sinf(a) * 5, 0.06);
+        CHECK_NEAR(p->num("y"), y0 + sinf(a) * 10 + cosf(a) * 5, 0.06);
+    }
+    g_onLocate = nullptr;
+    Cameras::setSimBoard(false);
+    for (const char *c : {"SET cam_top_m11 0.02", "SET cam_top_off_x 0", "SET cam_top_off_y 0"})
+        CHECK(lastOk(cmd(c)));
 }
 
 static void testCalibrationMaths()
@@ -439,6 +680,9 @@ static void testPapCheck()
             job.append(b, n);
         fclose(src);
     }
+    const size_t park = job.find("Y280 Z50"); // a fixed machine Z: not held by the lowest heights (testJobRun)
+    if (park != std::string::npos)
+        job.erase(park + 4, 4);
     writeFile("/jobs/board.pap", job);
     auto r = cmd("CHECK /jobs/board.pap");
     CHECK(lastOk(r));
@@ -464,6 +708,18 @@ static void testPapCheck()
     const size_t at = job.find("\n[feeders]") + 1; // the section header, not the comment above it
     writeFile("/jobs/fid.pap", job.substr(0, at) + "fiducial = 2, 2\nfiducial = 60, 40\n" + job.substr(at));
     CHECK(lastOk(cmd("CHECK /jobs/fid.pap")));
+    // Several boards in one job: ORIGIN moves to the next board, FIDUCIALS measures it there
+    writeFile("/jobs/multi.pap", "[job]\nname = multi\nrun_before = b2\n[board]\norigin = 20, 30\n[feeders]\n"
+                                 "[func b2]\nORIGIN X120 Y30\nFIDUCIALS 2, 2 ; 60, 40\nFIDUCIALS 1,1;2,2;3,3\n");
+    CHECK(lastOk(cmd("CHECK /jobs/multi.pap")));
+    writeFile("/jobs/multi-bad.pap", "[job]\nname = bad\nrun_before = b2\n[board]\norigin = 20, 30\n[feeders]\n"
+                                     "[func b2]\nORIGIN X120\nFIDUCIALS 2, 2\nFIDUCIALS 1,1;2,2;3,3;4,4\n");
+    r = cmd("CHECK /jobs/multi-bad.pap");
+    problems = 0;
+    for (auto &l : r)
+        if (l.compare(0, 7, "problem") == 0)
+            problems++;
+    CHECK(problems == 3);
 }
 
 // ---- end to end ---------------------------------------------------------------------------------
@@ -478,10 +734,25 @@ static void testJobRun()
     CHECK(lastOk(cmd("SET pick_ms 20")));
     CHECK(lastOk(cmd("SET place_ms 20")));
 
+    // Lowest heights: the seesaw never goes past them (reach 10: nozzle -5 at feeders, -7 placing, paste +8)
+    CHECK(lastOk(cmd("SET pick_min_z -5")));
+    CHECK(lastOk(cmd("SET place_min_z -7")));
+    CHECK(lastOk(cmd("SET paste_min_z 8")));
+    std::atomic<bool> watch{true};
+    float zMin = 0, zMax = 0;
+    std::thread watcher([&] {
+        while (watch)
+        {
+            const float z = octo.status().pos[OZ];
+            zMin = std::min(zMin, z), zMax = std::max(zMax, z);
+            delay(2);
+        }
+    });
+
     auto ch = std::make_shared<Channel>("job");
     ports.add(ch);
     ch->pushLine("RUN /jobs/fid.pap");
-    bool done = false, sawPart = false, sawFid = false, failed = false;
+    bool done = false, sawPart = false, sawFid = false, failed = false, sawLine = false;
     int continues = 0;
     std::string lastJob;
     const uint32_t t0 = millis();
@@ -511,6 +782,8 @@ static void testJobRun()
             {
                 lastJob = l;
                 const Record r = Record::parse(l);
+                if (r.integer("line") > 0)
+                    sawLine = true;
                 const std::string st = r.str("state");
                 if (st == "done" || st == "failed" || st == "stopped")
                 {
@@ -529,6 +802,13 @@ static void testJobRun()
         if (runner.state() == RUN_MESSAGE)
             runner.cont();
     }
+    watch = false;
+    watcher.join();
+    std::cerr << "  z " << zMin << " .. " << zMax << std::endl;
+    CHECK(zMin > -7.05f && zMin < -4.5f);
+    CHECK(zMax < 8.05f);
+    for (const char *k : {"pick", "place", "paste"})
+        CHECK(lastOk(cmd(std::string("SET ") + k + "_min_z -50")));
     if (failed || !done)
         std::cerr << "  last job state: " << lastJob << std::endl;
     CHECK(done);
@@ -538,6 +818,7 @@ static void testJobRun()
     CHECK(r.integer("skipped") == 0);
     CHECK(sawPart);
     CHECK(sawFid);
+    CHECK(sawLine); // JOB line= follows the file
     ch->close();
 }
 
@@ -562,10 +843,17 @@ static void testFeederTeeth()
     CHECK_NEAR(rec.num("advance"), 17.5, 1e-3);
     CHECK(lastOk(cmd("SET feeder_wheel_teeth 20")));
     CHECK(lastOk(cmd("FEEDER SET 1 teeth=1")));
+    // Part height: 0 ... 50 mm, shown and kept in the file
+    CHECK(!lastOk(cmd("FEEDER SET 1 part_height=-1")));
+    r = cmd("FEEDER SET 1 part_height=0.8");
+    CHECK(lastOk(r));
+    CHECK_NEAR(Record::parse(r[0]).num("part_height"), 0.8, 1e-3);
     // Survives a reload from the file
     Feeder f;
     CHECK(feeders.load(1, f));
     CHECK(f.teeth == 1);
+    CHECK_NEAR(f.partHeight, 0.8, 1e-3);
+    CHECK(lastOk(cmd("FEEDER SET 1 part_height=0")));
     CHECK_NEAR(FeederStore::advanceDeg(f), 18, 1e-3);
 }
 
@@ -641,6 +929,260 @@ static void testFeederQr()
     CHECK(lastOk(r));
 }
 
+// SCAN ASK: at every feeder the operator says which one it is (USE / NEW / SKIP), no QR code
+static void testFeederAsk()
+{
+    CHECK(!lastOk(cmd("SCAN USE 1"))); // not asking
+    auto ch = std::make_shared<Channel>("scanask");
+    ports.add(ch);
+    ch->pushLine("SCAN ASK");
+    bool done = false;
+    int asked = 0, found = 0, newNum = 0, near1 = -1;
+    float newPos = 0;
+    const uint32_t t0 = millis();
+    while (!done && millis() - t0 < 120000)
+    {
+        service();
+        feederScan.update();
+        std::string l;
+        while (ch->popLine(l, 0))
+        {
+            const Record rec = Record::parse(l);
+            if (l.compare(0, 11, "!scan found") == 0)
+            {
+                found++;
+                CHECK(rec.str("id").empty() || rec.integer("new") == 0);
+                if (rec.integer("new"))
+                    newNum = (int)rec.integer("num"), newPos = (float)rec.num("pos");
+            }
+            else if (l.compare(0, 5, "!scan") == 0)
+            {
+                const std::string st = rec.str("state");
+                if (st == "done" || st == "failed")
+                    done = true;
+                if (st == "asking" && rec.num("pos") > 0)
+                {
+                    // answers: 1st feeder = the one taught there, 2nd = new, 3rd = skip, 4th = stop
+                    const float pos = (float)rec.num("pos");
+                    const int near = (int)rec.integer("near");
+                    static float lastPos = -1;
+                    if (fabsf(pos - lastPos) < 0.01f)
+                        continue; // the same question again
+                    lastPos = pos;
+                    asked++;
+                    if (asked == 1)
+                    {
+                        near1 = near;
+                        CHECK(!lastOk(cmd("SCAN USE 99"))); // no such feeder
+                        CHECK(lastOk(cmd(("SCAN USE " + std::to_string(near)).c_str())));
+                        CHECK(!lastOk(cmd("SCAN NEW"))); // answered already
+                    }
+                    else if (asked == 2)
+                        CHECK(lastOk(cmd("SCAN NEW")));
+                    else if (asked == 3)
+                        CHECK(lastOk(cmd("SCAN SKIP")));
+                    else
+                        CHECK(lastOk(cmd("SCAN STOP")));
+                }
+            }
+        }
+    }
+    ch->close();
+    CHECK(done);
+    CHECK(asked == 4);
+    CHECK(near1 > 0);
+    CHECK(found == 2);
+    CHECK(newNum > 0);
+    CHECK_NEAR(newPos, 110, 15);
+    // the new feeder has the position; delete it again (later tests expect 4 feeders)
+    auto r = cmd(("FEEDER " + std::to_string(newNum)).c_str());
+    CHECK(lastOk(r));
+    if (!r.empty())
+        CHECK_NEAR(Record::parse(r[0]).num("pos"), newPos, 0.01);
+    CHECK(lastOk(cmd(("FEEDER DELETE " + std::to_string(newNum)).c_str())));
+
+    // Gantry homes at the far end (e1_home_dir +1): the scan runs towards 0, the first feeder is the last one
+    CHECK(lastOk(cmd("SET e1_home_dir 1")));
+    ch = std::make_shared<Channel>("scanask2");
+    ports.add(ch);
+    ch->pushLine("SCAN ASK");
+    float first = -1;
+    done = false;
+    const uint32_t t1 = millis();
+    while (!done && millis() - t1 < 120000)
+    {
+        service();
+        feederScan.update();
+        std::string l;
+        while (ch->popLine(l, 0))
+        {
+            const Record rec = Record::parse(l);
+            if (l.compare(0, 5, "!scan") != 0 || l.compare(0, 11, "!scan found") == 0)
+                continue;
+            const std::string st = rec.str("state");
+            if (st == "done" || st == "failed")
+                done = true;
+            if (st == "asking" && first < 0)
+            {
+                first = (float)rec.num("pos");
+                CHECK(lastOk(cmd("SCAN STOP")));
+            }
+        }
+    }
+    ch->close();
+    CHECK(done);
+    CHECK_NEAR(first, 250, 1);
+    CHECK(lastOk(cmd("SET e1_home_dir -1")));
+
+    // Every feeder gets its own position: "all_found" once, CONTINUE runs on to the end of the rail
+    CHECK(!lastOk(cmd("SCAN CONTINUE"))); // not waiting
+    ch = std::make_shared<Channel>("scanask3");
+    ports.add(ch);
+    ch->pushLine("SCAN ASK");
+    done = false;
+    int allFound = 0, asks = 0;
+    float lastAsk = -1;
+    std::vector<float> got;
+    const uint32_t t2 = millis();
+    while (!done && millis() - t2 < 120000)
+    {
+        service();
+        feederScan.update();
+        std::string l;
+        while (ch->popLine(l, 0))
+        {
+            const Record rec = Record::parse(l);
+            if (l.compare(0, 11, "!scan found") == 0)
+            {
+                got.push_back((float)rec.num("pos"));
+                continue;
+            }
+            if (l.compare(0, 5, "!scan") != 0)
+                continue;
+            const std::string st = rec.str("state");
+            if (st == "done" || st == "failed")
+                done = true;
+            if (st == "asking" && fabsf((float)rec.num("pos") - lastAsk) > 0.01f)
+            {
+                lastAsk = (float)rec.num("pos");
+                asks++;
+                CHECK(rec.integer("near") > 0);
+                CHECK(lastOk(cmd(("SCAN USE " + std::to_string(rec.integer("near"))).c_str())));
+            }
+            if (st == "all_found" && !allFound++)
+                CHECK(lastOk(cmd("SCAN CONTINUE")));
+        }
+    }
+    ch->close();
+    CHECK(done);
+    CHECK(asks == 4);
+    CHECK(allFound >= 1);
+    CHECK(got.size() == 4);
+    // fast search, back off, slow approach: the exact simulated positions
+    const float want[] = {40, 110, 180, 250};
+    for (size_t i = 0; i < got.size() && i < 4; i++)
+        CHECK_NEAR(got[i], want[i], 0.01);
+
+    // Stop while E1 searches: answered at once, the scan ends within a few seconds
+    ch = std::make_shared<Channel>("scanstop");
+    ports.add(ch);
+    ch->pushLine("SCAN ASK");
+    bool searching = false;
+    done = false;
+    const uint32_t t3 = millis();
+    uint32_t stopAt = 0;
+    while (!done && millis() - t3 < 60000)
+    {
+        service();
+        feederScan.update();
+        std::string l;
+        while (ch->popLine(l, 0))
+        {
+            if (l.compare(0, 5, "!scan") != 0)
+                continue;
+            const std::string st = Record::parse(l).str("state");
+            if (st == "done" || st == "failed")
+                done = true;
+            if (st == "searching" && !searching)
+            {
+                searching = true;
+                const uint32_t c0 = millis();
+                CHECK(lastOk(cmd("SCAN STOP")));
+                CHECK(millis() - c0 < 1000);
+                stopAt = millis();
+            }
+        }
+    }
+    ch->close();
+    CHECK(searching && done);
+    CHECK(stopAt && millis() - stopAt < 5000);
+}
+
+// Feeder types: the nozzle on the dot -> the pockets open in the window (WS2812 feeder, from the back: 4 at X 43.2 .. 67.2)
+static void testFeederTypes()
+{
+    auto r = cmd("FEEDER TYPES");
+    CHECK(lastOk(r));
+    bool ws = false;
+    for (auto &l : r)
+        if (l.compare(0, 6, "ftype ") == 0)
+        {
+            const Record t = Record::parse(l);
+            if (t.str("id") == "ws2812")
+                ws = t.integer("fit") == 4 && t.str("name") == "WS2812 LED strip";
+        }
+    CHECK(ws);
+    r = cmd("FEEDER ADD");
+    CHECK(lastOk(r));
+    const int n = r.empty() ? 0 : (int)Record::parse(r[0]).integer("num");
+    const std::string N = std::to_string(n);
+    CHECK(!lastOk(cmd("FEEDER SET " + N + " type=nonsense")));
+    // a dot without a type: kept, no pockets
+    r = cmd("FEEDER DOT " + N + " x=100 y=200");
+    CHECK(lastOk(r));
+    CHECK(Record::parse(r[0]).integer("pockets") == 0);
+    // the type with the dot already there: pockets at once (feeder X = machine +X, feeder Y flipped)
+    r = cmd("FEEDER SET " + N + " type=ws2812 next=1");
+    CHECK(lastOk(r));
+    r = cmd("FEEDER " + N);
+    std::vector<std::pair<float, float>> pk;
+    for (auto &l : r)
+        if (l.compare(0, 7, "pocket ") == 0)
+            pk.push_back({(float)Record::parse(l).num("x"), (float)Record::parse(l).num("y")});
+    CHECK(pk.size() == 4);
+    const float wantX[] = {139.2f, 147.2f, 155.2f, 163.2f};
+    for (size_t i = 0; i < pk.size() && i < 4; i++)
+    {
+        CHECK_NEAR(pk[i].first, wantX[i], 0.01);
+        CHECK_NEAR(pk[i].second, 209, 0.01);
+    }
+    const Record fr = Record::parse(r[0]);
+    CHECK(fr.str("type") == "ws2812" && fr.integer("teeth") == 8 && fr.flag("dot"));
+    CHECK_NEAR(fr.num("dot_x"), 100, 0.01);
+    // not mirrored, turned 90 deg: feeder X along machine +Y, feeder Y along -X
+    CHECK(lastOk(cmd("SET feeder_mirror 0")));
+    CHECK(lastOk(cmd("SET feeder_turn 90")));
+    r = cmd("FEEDER DOT " + N + " x=10 y=20");
+    CHECK(lastOk(r));
+    pk.clear();
+    for (auto &l : r)
+        if (l.compare(0, 7, "pocket ") == 0)
+            pk.push_back({(float)Record::parse(l).num("x"), (float)Record::parse(l).num("y")});
+    CHECK(pk.size() == 4);
+    if (pk.size() == 4)
+    {
+        CHECK_NEAR(pk[0].first, 10 + 9, 0.01); // dy -9 turned: x = -dy
+        CHECK_NEAR(pk[0].second, 20 + 39.2, 0.01);
+    }
+    CHECK(lastOk(cmd("SET feeder_turn 0")));
+    CHECK(lastOk(cmd("SET feeder_mirror 1")));
+    // back to manual: the pockets stay, the file keeps the dot
+    r = cmd("FEEDER SET " + N + " type=none");
+    CHECK(lastOk(r));
+    CHECK(Record::parse(r[0]).str("type").empty() && Record::parse(r[0]).integer("pockets") == 4);
+    CHECK(lastOk(cmd("FEEDER DELETE " + N)));
+}
+
 // Top light is always on, dark while the bottom (NeoPixel) light is on
 static int lightAfter(const char *line, const char *key)
 {
@@ -650,6 +1192,431 @@ static int lightAfter(const char *line, const char *key)
         service();
     auto r = cmd("STATUS");
     return r.empty() ? -1 : (int)Record::parse(r[0]).integer(key, -1);
+}
+
+// CAL HEADS NOZZLE CAM with the bottom camera at the very end of Y: test moves away from the edge
+static void testHeadsAtEdge()
+{
+    // the shown picture: 3 x 2, turned clockwise, then mirrored
+    for (int m = 0; m < 3; m++)
+    {
+        std::vector<uint8_t> rgb;
+        for (int i = 0; i < 6; i++)
+            rgb.insert(rgb.end(), 3, (uint8_t)i);
+        int w = 3, h = 2;
+        PictureView v;
+        v.turn = m == 0 ? 90 : m == 1 ? 0 : 270;
+        v.flipX = m == 1;
+        applyView(rgb, w, h, v);
+        std::string t;
+        for (size_t i = 0; i < rgb.size(); i += 3)
+            t += (char)('0' + rgb[i]);
+        CHECK(w == (m == 1 ? 3 : 2) && h == (m == 1 ? 2 : 3));
+        CHECK(t == (m == 0 ? "304152" : m == 1 ? "210543" : "251403"));
+    }
+
+    CHECK(lastOk(cmd("HOME", 60000)));
+    cmd("WAIT", 60000);
+    CHECK(lastOk(cmd("SET travel_x 300")));
+    CHECK(lastOk(cmd("SET travel_y 250")));
+    std::atomic<bool> run{true};
+    std::atomic<float> camY{250}; // head Y with the tip on the cross
+    // camera turned by 90 degrees, 40 px per mm; the simulated tip is drawn at +12 / -8 px
+    std::thread follow([&] {
+        while (run)
+        {
+            const OctoStatus s = octo.status();
+            Cameras::setSimShift(-12 + 40 * (s.pos[OY] - camY), 8 - 40 * (s.pos[OX] - 150));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+    auto at = [](const char *xy) {
+        CHECK(lastOk(cmd(std::string("MOVE ") + xy + " speed=200", 60000)));
+        cmd("WAIT", 60000);
+        delay(200);
+    };
+    at("x=149.5 y=250");
+    CHECK(lastOk(cmd("CAL HEADS NOZZLE CAM", 60000)));
+    CHECK_NEAR(octo.status().pos[OX], 150, 0.06);
+    CHECK_NEAR(octo.status().pos[OY], 250, 0.06);
+    // X at its end as well: that one clamped, too
+    at("x=150 y=248");
+    CHECK(lastOk(cmd("CAL HEADS NOZZLE CAM", 60000)));
+    CHECK_NEAR(octo.status().pos[OY], 250, 0.06);
+    // the cross is 0.3 mm beyond the end: as far as it goes, the rest is measured
+    camY = 250.3f;
+    at("x=150 y=249.5");
+    const std::vector<std::string> rv = cmd("CAL HEADS NOZZLE CAM", 60000);
+    CHECK(lastOk(rv));
+    const std::string r = rv.empty() ? "" : rv.front();
+    CHECK_NEAR(octo.status().pos[OY], 250, 0.02);
+    CHECK(r.find("y=250.3") != std::string::npos || r.find("y=250.29") != std::string::npos);
+    // 3 mm beyond: refused, and it says why
+    camY = 253;
+    at("x=150 y=249.5");
+    const std::vector<std::string> farv = cmd("CAL HEADS NOZZLE CAM", 60000);
+    CHECK(!lastOk(farv));
+    const std::string far = farv.empty() ? "" : farv.back();
+    CHECK(far.find("end of") != std::string::npos);
+    // CAL BOTTOM at the edge: the matrix comes out right (camera turned by 90 degrees, 0.025 mm / px)
+    camY = 250;
+    at("x=150 y=250");
+    CHECK(lastOk(cmd("CAL BOTTOM step=2", 60000)));
+    CHECK_NEAR(settings.cam[0].m[0], 0, 0.0008);
+    CHECK_NEAR(settings.cam[0].m[1], -0.025, 0.0008);
+    CHECK_NEAR(settings.cam[0].m[2], 0.025, 0.0008);
+    CHECK_NEAR(settings.cam[0].m[3], 0, 0.0008);
+    run = false;
+    follow.join();
+    Cameras::setSimShift(0, 0);
+    settings.setDefaults();
+}
+
+// Keep-out zones
+static void testKeepout()
+{
+    settings.setDefaults();
+    keepout.load(); // installs the guard
+    for (const char *c : {"HOME", "SET travel_x 300", "SET travel_y 300", "SET worktop_z_nozzle -10", "SET worktop_z_paste 10", "SET head1_offset_x 30",
+                          "SET head1_offset_y 0", "NOZZLE MOUNTED 0"})
+        CHECK(lastOk(cmd(c, 60000)));
+    cmd("WAIT", 60000);
+    auto ok = [](const std::string &c) {
+        const auto r = cmd(c, 60000);
+        cmd("WAIT", 60000);
+        delay(70); // a fresh status: JOG is shortened at the edges with it
+        return lastOk(r);
+    };
+    CHECK(ok("KEEPOUT ADD"));
+    CHECK(!ok("KEEPOUT 1 on=1")); // nothing set yet
+    CHECK(ok("KEEPOUT 1 x1=140 y1=140 x2=100 y2=100 nozzle=6 paste=8 name=clip"));
+    CHECK(!ok("KEEPOUT 1 name=\"a b\""));
+    CHECK(ok("KEEPOUT 1 on=1"));
+    CHECK(ok("MOVE x=50 y=120 z=0 speed=200"));
+    // nozzle: level (10 mm up) passes; 5 mm up does not, neither into it nor right through
+    CHECK(ok("MOVE x=120 speed=200"));
+    CHECK(ok("MOVE z=-4 speed=200"));    // 6 mm up: allowed
+    CHECK(!ok("MOVE z=-5 speed=200"));
+    CHECK(!ok("JOG z=-1 speed=200"));
+    CHECK(ok("MOVE z=0 speed=200"));
+    CHECK(ok("MOVE x=200 speed=200"));
+    CHECK(ok("MOVE z=-5 speed=200"));
+    CHECK(!ok("MOVE x=20 speed=200"));   // through it
+    CHECK(!ok("JOG x=-70 speed=200"));
+    CHECK(ok("MOVE x=200 y=20 speed=200"));
+    CHECK(ok("MOVE x=20 speed=200"));    // past it
+    CHECK(ok("MOVE z=-9 speed=200"));
+    CHECK(!ok("MOVE x=220 y=220 z=-3 speed=200")); // diagonal: still too low in the middle of it
+    // paste tip: 30 mm to the right of the head
+    CHECK(ok("MOVE z=0 speed=200"));
+    CHECK(ok("MOVE x=60 y=120 speed=200"));
+    CHECK(ok("MOVE z=5 speed=200"));
+    CHECK(!ok("MOVE x=90 speed=200"));   // the tip would be at 120
+    CHECK(ok("MOVE z=2 speed=200"));     // 8 mm up
+    CHECK(ok("MOVE x=90 speed=200"));
+    // several in a row without waiting: the end of the queue counts
+    CHECK(ok("MOVE z=0 speed=200"));
+    CHECK(lastOk(cmd("MOVE x=200 y=200 speed=200")));
+    CHECK(lastOk(cmd("MOVE z=-8 speed=200")));
+    CHECK(!lastOk(cmd("MOVE x=120 y=120 speed=200")));
+    cmd("WAIT", 60000);
+    // switched on while the tip is in there: up works, sideways does not
+    CHECK(ok("KEEPOUT 1 on=0"));
+    CHECK(ok("MOVE x=120 y=120 speed=200"));
+    CHECK(ok("KEEPOUT 1 on=1"));
+    CHECK(!ok("MOVE x=200 speed=200"));
+    CHECK(!ok("MOVE z=-9 speed=200"));
+    CHECK(ok("MOVE z=-6 speed=200"));
+    CHECK(ok("MOVE z=0 speed=200"));
+    CHECK(ok("MOVE x=200 y=200 speed=200"));
+    // load cell in a zone: the touch-off may go down there
+    for (const char *c : {"SET loadcell 1", "SET loadcell_x 120", "SET loadcell_y 120"})
+        CHECK(ok(c));
+    CHECK(ok("NOZZLE TOUCH"));
+    CHECK(ok("SET worktop_z_nozzle -10"));
+    // pass only for short moves
+    {
+        KeepoutPass pass(0.5f);
+        CHECK(ok("MOVE z=-6 speed=200"));
+        CHECK(!ok("MOVE x=130 speed=200"));
+        CHECK(ok("MOVE z=0 speed=200"));
+    }
+    // corners and heights taken over from the head
+    CHECK(ok("MOVE x=10 y=20 z=-3 speed=200"));
+    CHECK(ok("KEEPOUT ADD"));
+    CHECK(ok("KEEPOUT 2 CORNER 1"));
+    CHECK(ok("KEEPOUT 2 CORNER 2 PASTE"));
+    CHECK(ok("KEEPOUT 2 HERE NOZZLE"));
+    const KeepoutZone z = keepout.zones()[1];
+    CHECK_NEAR(z.x1, 10, 0.02);
+    CHECK_NEAR(z.x2, 40, 0.02);
+    CHECK_NEAR(z.nozzle, 7, 0.02);
+    // job travel height clears the zones that are on
+    CHECK_NEAR(keepout.clearHeight(false), 6, 0.001);
+    CHECK_NEAR(keepout.clearHeight(true), 8, 0.001);
+    // saved and loaded again
+    keepout.set({});
+    CHECK(!keepout.active());
+    keepout.load();
+    CHECK(keepout.active() && keepout.zones().size() == 2 && keepout.zones()[0].name == "clip");
+    // joystick: stopped before the zone, the other axis goes on
+    CHECK(ok("MOVE x=90 y=120 z=-5 speed=200"));
+    delay(150);
+    CHECK(keepout.blockedAt() == 0);
+    commands::jogVelocity("JOGV x=50.00 y=0.00");
+    CHECK(keepout.blockedAt() != 0);
+    CHECK(keepout.blockedBy().find("clip") != std::string::npos);
+    const uint32_t t = keepout.blockedAt();
+    delay(30);
+    commands::jogVelocity("JOGV x=-50.00 y=0.00"); // away
+    CHECK(keepout.blockedAt() == t);
+    CHECK(ok("KEEPOUT 2 DELETE"));
+    CHECK(ok("KEEPOUT 1 DELETE"));
+    CHECK(!keepout.active());
+    CHECK(ok("MOVE z=0 speed=200"));
+    settings.setDefaults();
+    settings.save();
+}
+
+static float field(const std::vector<std::string> &r, const char *type, const char *key)
+{
+    for (const auto &l : r)
+        if (l.compare(0, strlen(type), type) == 0 && l[strlen(type)] == ' ')
+            return Record::parse(l).num(key);
+    CHECK(false);
+    return -999;
+}
+
+// TEST: single actions outside a job
+static void testActions()
+{
+    CHECK(lastOk(cmd("HOME", 60000)));
+    cmd("WAIT", 60000);
+    for (const char *c : {"SET travel_x 300", "SET travel_y 300", "SET nozzle_count 3", "SET nozzle_x_1 10", "SET nozzle_x_2 20", "SET nozzle_x_3 30",
+                          "SET nozzle_y 200", "SET loadcell 1", "SET loadcell_x 120", "SET loadcell_y 60", "SET cam_bottom_x 150",
+                          "SET cam_bottom_y 100", "NOZZLE MOUNTED 0", "NOZZLE 1 name=A dz=0", "NOZZLE 3 name=C dz=0.5"})
+        CHECK(lastOk(cmd(c)));
+    nozzles.simFill();
+    CHECK(!lastOk(cmd("TEST")));
+    CHECK(!lastOk(cmd("TEST CHANGE 9")));
+    // Change + check: sensor, camera, slow touch; the settings of NOZZLE CHANGE stay as they are
+    CHECK(lastOk(cmd("SET nozzle_calibrate 1")));
+    auto r = cmd("TEST CHANGE 1 cam=1 touch=1", 120000);
+    CHECK(lastOk(r));
+    CHECK(nozzles.mounted() == 1 && settings.nozzleCalibrate == 1);
+    CHECK(field(r, "check", "picked") == 1);
+    CHECK(field(r, "check", "slot_empty") == 1);
+    CHECK(field(r, "check", "seen") == 1);
+    CHECK(field(r, "check", "touched") == 1);
+    // the touch sets the worktop height itself (simulated worktop 10 mm + this nozzle's length), no per-nozzle dz
+    CHECK_NEAR(settings.reach(1), 10 + Nozzles::simTipDz(1), 0.02);
+    // Wrong stored height by 5 mm, both ways: the slow one starts from level and still finds it
+    for (const char *wrong : {"SET worktop_z_nozzle -5", "SET worktop_z_nozzle -15"})
+    {
+        CHECK(lastOk(cmd(wrong)));
+        CHECK(lastOk(cmd("TEST TOUCH", 120000)));
+        CHECK_NEAR(settings.reach(1), 10 + Nozzles::simTipDz(1), 0.02);
+    }
+    // Paste tip on the pad; every touch sets its own trigger force on the board
+    CHECK(lastOk(cmd("SET head1_offset_x 20")));
+    CHECK(lastOk(cmd("SET head1_offset_y 10")));
+    CHECK(lastOk(cmd("SET worktop_z_paste 8")));
+    CHECK(lastOk(cmd("SET paste_min_z 7")));
+    CHECK(lastOk(cmd("SET lc_trigger_paste 55")));
+    CHECK(lastOk(cmd("SET lc_trigger_nozzle 22")));
+    auto trigger = [] {
+        const OctoReply g = octo.call("GET lc_trigger");
+        return g.records.empty() ? 0.0f : g.records[0].num("value");
+    };
+    CHECK(lastOk(cmd("TEST TOUCH PASTE", 120000)));
+    CHECK_NEAR(settings.reach(0), 9.3, 0.02);
+    CHECK_NEAR(settings.minZ[2], 7, 0.001); // absolute: the touch-off doesn't move it
+    CHECK(lastOk(cmd("SET paste_min_z -50")));
+    CHECK_NEAR(trigger(), 55, 0.1);
+    delay(200);
+    CHECK_NEAR(octo.status().pos[OZ], 0, 0.02);
+    CHECK(lastOk(cmd("TEST TOUCH", 120000)));
+    CHECK_NEAR(trigger(), 22, 0.1);
+    // Into another slot: full one refused, an empty one takes its name along
+    CHECK(!lastOk(cmd("TEST PUT 3", 60000)));
+    CHECK(nozzles.mounted() == 1);
+    nozzles.simTake(3);
+    CHECK(lastOk(cmd("TEST PUT 3", 60000)));
+    CHECK(nozzles.mounted() == 0);
+    CHECK(nozzles.slot(3).name == "A" && nozzles.slot(1).name == "C");
+    // Nothing on the head: says so, stores nothing
+    const float reach = settings.reach(1);
+    r = cmd("TEST CHECK", 120000);
+    CHECK(lastOk(r) && field(r, "check", "picked") == 0);
+    CHECK(settings.reach(1) == reach);
+
+    // High rack: travel 0.5 mm above level. Nothing goes sideways near it lower than that
+    CHECK(lastOk(cmd("SET nozzle_z_safe 0.5")));
+    nozzles.simFill();
+    nozzles.setMounted(0);
+    {
+        for (const auto &st : nozzles.plan(2))
+            if (st.kind == NozzleStep::MOVE)
+                CHECK(st.z <= 0.5f);
+        // every sideways step of a change starts and ends at the travel height
+        nozzles.setMounted(1);
+        float px = -1, py = -1, pz = 0.5f;
+        for (const auto &st : nozzles.plan(2))
+        {
+            if (st.kind == NozzleStep::HOMEZ)
+                pz = 0; // homing leaves it at level
+            if (st.kind != NozzleStep::MOVE)
+                continue;
+            // sideways only at the travel height, or at the camera height over to the bottom camera
+            const float cz = settings.camBottomPos[2];
+            if (px >= 0 && hypotf(st.x - px, st.y - py) > 0.01f)
+                CHECK((pz >= 0.499f || pz == cz) && (st.z >= 0.499f || st.z == cz));
+            px = st.x, py = st.y, pz = st.z;
+        }
+        nozzles.setMounted(0);
+        // Slide-in slots: back = down beside it, in at park, up (unlocked), out. Pick up = push on, up to park, out, up
+        CHECK(lastOk(cmd("SET nozzle_slide_y -15")));
+        CHECK(lastOk(cmd("SET nozzle_z_pick -6")));
+        CHECK(lastOk(cmd("SET nozzle_z_drop -4")));
+        CHECK(lastOk(cmd("SET nozzle_z_off -1")));
+        CHECK(lastOk(cmd("SET nozzle_calibrate 0")));
+        nozzles.setMounted(1);
+        std::string seq;
+        for (const auto &st : nozzles.plan(2))
+        {
+            char t[64];
+            if (st.kind == NozzleStep::HOMEZ)
+                seq += "home ";
+            if (st.kind == NozzleStep::ZFLAG)
+                seq += "flag ";
+            if (st.kind == NozzleStep::CURRENT)
+                seq += st.ms ? "cur " : "norm ";
+            if (st.kind != NozzleStep::MOVE)
+                continue;
+            snprintf(t, sizeof(t), "%.0f,%.0f,%.1f ", st.x, st.y, st.z);
+            seq += t;
+        }
+        // back: front, park, in at park, push-off (raised current), flag, out at push-off height, home, travel.
+        // pick up: front, in at travel, push-off height, push on (raised), park, out at park, home, travel
+        CHECK(seq == "10,185,0.5 10,185,-4.0 10,200,-4.0 cur 10,200,-1.0 norm flag 10,185,-1.0 home 10,185,0.5 "
+                     "20,185,0.5 20,200,0.5 20,200,-1.0 cur 20,200,-6.0 20,200,-4.0 norm 20,185,-4.0 home 20,185,0.5 ");
+        nozzles.setMounted(0);
+        for (const char *c : {"SET nozzle_slide_y 0", "SET nozzle_z_pick -8", "SET nozzle_z_drop -8", "SET nozzle_z_off 0"})
+            CHECK(lastOk(cmd(c)));
+        CHECK(lastOk(cmd("TEST CHANGE 1", 120000)));
+        CHECK_NEAR(nozzles.travelZ(), 0.5, 0.001);
+        // Push-off on the flag (the sim's flag: Z < 0): "stuck", stops with the nozzle still on the head
+        CHECK(lastOk(cmd("SET nozzle_z_off -1")));
+        CHECK(!lastOk(cmd("NOZZLE CHANGE 0", 120000)));
+        CHECK(nozzles.mounted() == 1);
+        CHECK(lastOk(cmd("SET nozzle_z_off 0")));
+        CHECK(lastOk(cmd("NOZZLE CHANGE 0", 120000)));
+        CHECK(nozzles.mounted() == 0);
+    }
+    CHECK(lastOk(cmd("MOVE z=0.5 speed=50")));
+    CHECK(lastOk(cmd("CAL Z PARK", 20000)));
+    CHECK_NEAR(settings.nozzleZDrop, 0.5, 0.02);
+    CHECK(lastOk(cmd("SET nozzle_z_drop -8")));
+    CHECK(lastOk(cmd("SET nozzle_z_safe 0")));
+    // Part: place position missing -> refused before anything moves
+    CHECK(!lastOk(cmd("TEST PART 0", 60000)));
+    CHECK(lastOk(cmd("SET test_place_x 80")));
+    CHECK(lastOk(cmd("SET test_place_y 90")));
+    CHECK(lastOk(cmd("SET test_place_z -7")));
+    Feeder f{};
+    f.num = 9, f.next = 1, f.pocketCount = 2;
+    f.pockets[0] = {50, 50}, f.pockets[1] = {54, 50};
+    CHECK(feeders.save(f));
+    CHECK(!lastOk(cmd("TEST PICK 77", 60000)));
+    r = cmd("TEST PICK 9", 60000);
+    CHECK(lastOk(r) && field(r, "pick", "pocket") == 1);
+    CHECK(feeders.load(9, f) && f.next == 2);
+    CHECK_NEAR(octo.status().pos[OX], 50, 1.0);
+    CHECK_NEAR(octo.status().pos[OZ], 0, 0.02);
+    CHECK(octo.status().pump > 0 && octo.status().valve);
+    r = cmd("TEST ORIENT", 60000);
+    CHECK(lastOk(r));
+    const float dx = field(r, "orient", "dx2"), dy = field(r, "orient", "dy2");
+    // turned to 90 deg; the place uses the offset measured at that angle
+    CHECK_NEAR(field(r, "orient", "target"), 90, 0.01);
+    CHECK(fabsf(field(r, "orient", "rot") - 90) < 45);
+    CHECK(fabsf(field(r, "orient", "rest")) < 0.2); // straight
+    CHECK(field(r, "orient", "turns") >= 1 && field(r, "orient", "turns") <= 8);
+    CHECK_NEAR(octo.status().pos[OROT], field(r, "orient", "rot"), 0.05);
+    r = cmd("TEST PLACE", 60000);
+    CHECK(lastOk(r));
+    CHECK(field(r, "place", "corrected") == 1);
+    CHECK_NEAR(field(r, "place", "x"), 80 - dx, 0.01);
+    CHECK_NEAR(field(r, "place", "y"), 90 - dy, 0.01);
+    CHECK_NEAR(field(r, "place", "z"), -7, 0.02); // absolute, as taught
+    delay(300);
+    CHECK(!octo.status().valve && octo.status().pump == 0);
+    // The camera turning direction set the wrong way round: still ends straight, and says so
+    {
+        const std::string sign = settings.camBottomRotSign >= 0 ? "-1" : "1", back = settings.camBottomRotSign >= 0 ? "1" : "-1";
+        CHECK(lastOk(cmd("SET cam_bottom_rot_sign " + sign)));
+        r = cmd("TEST ORIENT", 60000);
+        CHECK(lastOk(r));
+        CHECK(fabsf(field(r, "orient", "rest")) < 0.2);
+        CHECK(lastOk(cmd("SET cam_bottom_rot_sign " + back)));
+    }
+    // Own part, all in one; the lowest height limits it
+    CHECK(lastOk(cmd("SET place_min_z " + std::to_string(5 - settings.reach(1)))));
+    r = cmd("TEST PART 0", 60000);
+    CHECK(lastOk(r));
+    CHECK_NEAR(field(r, "place", "z"), 5 - settings.reach(1), 0.02);
+    // Way in to the bottom camera: Z goes down and up only there (or at the test place), never over the camera
+    {
+        const float camZ = settings.camBottomPos[2];
+        for (const char *c : {"SET cam_bottom_z -3", "SET cam_bottom_entry_x 120", "SET cam_bottom_entry_y 150", "SET place_min_z -50"})
+            CHECK(lastOk(cmd(c)));
+        std::vector<std::array<float, 3>> trace;
+        SimTransport::moveLog = &trace;
+        r = cmd("TEST PART 0", 60000);
+        SimTransport::moveLog = nullptr;
+        CHECK(lastOk(r));
+        int atEntry = 0, elsewhere = 0;
+        for (size_t i = 1; i < trace.size(); i++)
+        {
+            if (fabsf(trace[i][2] - trace[i - 1][2]) < 0.0005f)
+                continue;
+            const float x = trace[i][0], y = trace[i][1];
+            if (hypotf(x - 120, y - 150) < 0.01f && hypotf(trace[i - 1][0] - 120, trace[i - 1][1] - 150) < 0.01f)
+                atEntry++; // straight down / up at the way in
+            else if (hypotf(x - 80, y - 90) > 5.0f) // the test place: down and up there is fine
+                elsewhere++;
+        }
+        CHECK(atEntry >= 2); // down and up
+        CHECK(elsewhere == 0);
+        char t[48];
+        snprintf(t, sizeof(t), "SET cam_bottom_z %.3f", (double)camZ);
+        for (const char *c : {(const char *)t, "SET cam_bottom_entry_x -1", "SET cam_bottom_entry_y -1"})
+            CHECK(lastOk(cmd(c)));
+    }
+    // No valve: the pump holds the part and goes off to let it go
+    CHECK(lastOk(cmd("SET valve_used 0")));
+    mosfets.openValve();
+    delay(100);
+    CHECK(octo.status().pump > 0);
+    mosfets.closeValve();
+    delay(100);
+    CHECK(octo.status().pump == 0 && !octo.status().valve);
+    CHECK(lastOk(cmd("SET valve_used 1")));
+    mosfets.closeValve();
+    // HALT in the middle ends it
+    std::thread halt([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        commands::urgentLine("HALT");
+    });
+    r = cmd("TEST CHANGE 2", 60000);
+    halt.join();
+    CHECK(!lastOk(r));
+    CHECK(r.back().find("stopped") != std::string::npos || r.back().find("aborted") != std::string::npos);
+    feeders.remove(9);
+    settings.setDefaults();
+    settings.save();
+    nozzles.setMounted(0);
+    nozzles.load();
 }
 
 static void testLights()
@@ -747,37 +1714,60 @@ static void testOctoSd()
 // Tool changer board: which sensor bit is which slot
 static void testNozzleLearn()
 {
+    auto hold = [](NozzleLearn &n, unsigned raw, int polls = NozzleLearn::HOLD) {
+        NozzleLearn::Step st = NozzleLearn::WAITING;
+        for (int i = 0; i < polls; i++)
+            st = n.feed(raw);
+        return st;
+    };
     NozzleLearn l;
     l.start(0x1F, 3);
     CHECK(l.active() && l.next() == 1);
-    CHECK(l.feed(0x1F) == NozzleLearn::WAITING);
-    CHECK(l.feed(0x1B) == NozzleLearn::ASSIGNED); // bit 2 dropped: slot 1
+    CHECK(hold(l, 0x1F) == NozzleLearn::WAITING);
+    CHECK(hold(l, 0x1D, NozzleLearn::HOLD - 1) == NozzleLearn::WAITING); // a short blip does not count
+    CHECK(hold(l, 0x1F) == NozzleLearn::WAITING);
+    CHECK(hold(l, 0x1B) == NozzleLearn::ASSIGNED); // bit 2 dropped: slot 1
     CHECK(l.bit(1) == 2 && l.next() == 2);
-    CHECK(l.feed(0x1F) == NozzleLearn::WAITING);  // the same nozzle back in: already taken, not slot 2
-    CHECK(l.next() == 2);
-    CHECK(l.feed(0x1C) == NozzleLearn::TWO_AT_ONCE); // bits 0 and 1 together: neither counts
-    CHECK(l.next() == 2);
-    CHECK(l.feed(0x1E) == NozzleLearn::ASSIGNED); // only bit 1 changes now: slot 2
-    CHECK(l.bit(2) == 1);
-    CHECK(l.feed(0x1F) == NozzleLearn::FINISHED); // bit 0 last
+    CHECK(hold(l, 0x1F) == NozzleLearn::WAITING);  // the same nozzle back in: already taken, not slot 2
+    CHECK(hold(l, 0x1C) == NozzleLearn::TWO_AT_ONCE); // bits 0 and 1 together: neither counts
+    CHECK(l.changed() == 0x03 && l.next() == 2);
+    CHECK(hold(l, 0x1E, 4) == NozzleLearn::TWO_AT_ONCE); // let go one after the other: no slot from that
+    CHECK(hold(l, 0x1F, 20) == NozzleLearn::WAITING);
+    CHECK(l.next() == 2 && l.changed() == 0);
+    l.feed(0x1D);                                     // bit 1 first, bit 0 one poll later: still two
+    CHECK(hold(l, 0x1C, 3) == NozzleLearn::TWO_AT_ONCE);
+    CHECK(hold(l, 0x1F, 20) == NozzleLearn::WAITING);
+    // bit 3 flickers all the time: not counted, named, and slot 2 still gets its bit
+    for (int i = 0; i < 10; i++)
+        l.feed(i & 1 ? 0x1F : 0x17);
+    CHECK(l.next() == 2 && l.noisy() == 0x08);
+    NozzleLearn::Step st = NozzleLearn::WAITING;
+    for (int i = 0; i < 4 && st == NozzleLearn::WAITING; i++)
+        st = l.feed(i & 1 ? 0x1D : 0x15);
+    CHECK(st == NozzleLearn::ASSIGNED && l.bit(2) == 1);
+    CHECK(hold(l, 0x1C) == NozzleLearn::FINISHED); // bit 0 last
     CHECK(l.bit(3) == 0 && !l.active());
-    CHECK(l.feed(0x00) == NozzleLearn::WAITING);  // finished: nothing moves any more
+    CHECK(l.feed(0x00) == NozzleLearn::WAITING);   // finished: nothing moves any more
 
     NozzleLearn off;
     off.start(0, 0);
     CHECK(!off.active());
 
+    auto learnPolls = [] {
+        for (int i = 0; i < NozzleLearn::HOLD; i++)
+            CHECK(lastOk(cmd("NOZZLE LEARN")));
+    };
     // Through the commands, on the simulated board: a wrong order ends up in nozzle_bit_n
     CHECK(lastOk(cmd("SET nozzle_count 3")));
     CHECK(lastOk(cmd("NOZZLE LEARN START")));
     CHECK(lastOk(cmd("NOZZLE LEARN")));
     nozzles.simFlipBit(4);
-    CHECK(lastOk(cmd("NOZZLE LEARN")));
+    learnPolls();
     nozzles.simFlipBit(0);
-    CHECK(lastOk(cmd("NOZZLE LEARN")));
+    learnPolls();
     CHECK(settings.nozzleBit[0] == 0);            // default until it is finished
     nozzles.simFlipBit(3);
-    CHECK(lastOk(cmd("NOZZLE LEARN")));
+    learnPolls();
     CHECK(settings.nozzleBit[0] == 4 && settings.nozzleBit[1] == 0 && settings.nozzleBit[2] == 3);
     CHECK(!lastOk(cmd("NOZZLE LEARN")));          // finished: not learning any more
     // Cancel keeps what was stored
@@ -806,6 +1796,8 @@ static void testLoadcell()
     CHECK(lastOk(cmd("SET nozzle_touchoff 1")));
     CHECK(lastOk(cmd("SENSORS")));
     CHECK(lastOk(cmd("SET nozzle_count 3")));
+    for (const char *c : {"SET nozzle_x_1 5", "SET nozzle_x_2 10", "SET nozzle_x_3 15", "SET nozzle_y 5"})
+        CHECK(lastOk(cmd(c)));
     CHECK(lastOk(cmd("NOZZLE MOUNTED 0")));
     nozzles.load(); // simulated rack: all slots full again
 
@@ -818,19 +1810,19 @@ static void testLoadcell()
     CHECK(lastOk(cmd("NOZZLE 1 dz=0")));
     CHECK(lastOk(cmd("NOZZLE CHANGE 1", 60000)));
     CHECK(nozzles.mounted() == 1);
-    CHECK_NEAR(nozzles.slot(1).dz, Nozzles::simTipDz(1), 0.01);
-    CHECK_NEAR(nozzles.offsetZ(), Nozzles::simTipDz(1), 0.01);
+    CHECK_NEAR(settings.reach(1), 10 + Nozzles::simTipDz(1), 0.01); // worktop height, measured with this nozzle
+    CHECK(nozzles.offsetZ() == 0);                                       // no per-nozzle dz in heights
 
     // NOZZLE TOUCH on its own, with a wrong stored height to start from
-    CHECK(lastOk(cmd("NOZZLE 1 dz=-1.5")));
+    CHECK(lastOk(cmd("SET worktop_z_nozzle -8.5")));
     auto r = cmd("NOZZLE TOUCH", 60000);
     CHECK(lastOk(r));
-    CHECK_NEAR(Record::parse(r[0]).num("dz"), Nozzles::simTipDz(1), 0.01);
-    CHECK_NEAR(nozzles.slot(1).dz, Nozzles::simTipDz(1), 0.01);
+    CHECK_NEAR(Record::parse(r[0]).num("reach"), 10 + Nozzles::simTipDz(1), 0.01);
+    CHECK_NEAR(settings.reach(1), 10 + Nozzles::simTipDz(1), 0.01);
 
     // Stored height 3 mm off and a short search: no contact, an error, the head goes back up
     CHECK(lastOk(cmd("SET loadcell_depth 0.5")));
-    CHECK(lastOk(cmd("NOZZLE 1 dz=-3")));
+    CHECK(lastOk(cmd("SET worktop_z_nozzle -7")));
     r = cmd("NOZZLE TOUCH", 60000);
     CHECK(!lastOk(r));
     CHECK(r.back().find("no contact") != std::string::npos);
@@ -886,15 +1878,60 @@ static std::string runJobFile(const std::string &path, bool &failed)
 static void testNozzles()
 {
     CHECK(lastOk(cmd("SET nozzle_count 3")));
-    CHECK(lastOk(cmd("SET nozzle_first_x 10")));
-    CHECK(lastOk(cmd("SET nozzle_first_y 200")));
-    CHECK(lastOk(cmd("SET nozzle_last_x 30")));
-    CHECK(lastOk(cmd("SET nozzle_last_y 210")));
     float x, y;
+    {
+        // a settings file from before 26 Nov 2026: slot 1 and the last slot -> one Y, an X for each slot
+        File f;
+        CHECK(storage.openWrite(f, "/settings.txt"));
+        f.print("nozzle_count = 3\nnozzle_first_x = 10\nnozzle_first_y = 200\nnozzle_last_x = 30\nnozzle_last_y = 210\n");
+        f.close();
+        settings.setDefaults();
+        CHECK(settings.load());
+        CHECK(nozzles.slotXY(2, x, y));
+        CHECK_NEAR(x, 20, 1e-4);
+        CHECK_NEAR(y, 205, 1e-4);
+        CHECK_NEAR(settings.nozzleX[2], 30, 1e-4);
+        CHECK(settings.save());
+        settings.setDefaults();
+        CHECK(settings.load());
+        CHECK_NEAR(settings.nozzleX[0], 10, 1e-4);
+        CHECK_NEAR(settings.nozzleY, 205, 1e-4);
+    }
+    {
+        // a settings file from before 28 Nov 2026: the reach (travel from level) becomes the absolute worktop Z
+        const GeneralSettings keep = settings;
+        File f;
+        CHECK(storage.openWrite(f, "/settings.txt"));
+        f.print("head1_reach = 49.6\nhead2_reach = 25.7\n");
+        f.close();
+        settings.setDefaults();
+        CHECK(settings.load());
+        CHECK_NEAR(settings.worktopZ[0], 49.6, 1e-4);
+        CHECK_NEAR(settings.worktopZ[1], -25.7, 1e-4);
+        CHECK_NEAR(settings.reach(1), 25.7, 1e-4);
+        settings.setDefaults(); // written back in the new form at once
+        CHECK(settings.load());
+        CHECK_NEAR(settings.worktopZ[1], -25.7, 1e-4);
+        settings = keep;
+        CHECK(settings.save());
+    }
+    CHECK(lastOk(cmd("SET nozzle_x_2 22.5")));
     CHECK(nozzles.slotXY(2, x, y));
-    CHECK_NEAR(x, 20, 1e-4);
-    CHECK_NEAR(y, 205, 1e-4);
+    CHECK_NEAR(x, 22.5, 1e-4);
+    CHECK(lastOk(cmd("SET nozzle_x_2 20")));
     CHECK(!nozzles.slotXY(4, x, y));
+    // slot without a position: a change to it is refused before anything moves
+    CHECK(lastOk(cmd("SET nozzle_count 4")));
+    {
+        std::string err;
+        CHECK(!nozzles.positionsSet(4, err));
+        CHECK(err.find("slot 4") != std::string::npos);
+        CHECK(nozzles.positionsSet(3, err));
+        const int on = nozzles.mounted();
+        CHECK(!nozzles.putInto(4, err)); // nothing swapped, nothing moved
+        CHECK(nozzles.mounted() == on);
+    }
+    CHECK(lastOk(cmd("SET nozzle_count 3")));
 
     CHECK(lastOk(cmd("NOZZLE 1 name=CN040")));
     CHECK(lastOk(cmd("NOZZLE 2 name=CN100 dx=0.1")));
@@ -922,8 +1959,100 @@ static void testNozzles()
     int moves = 0, expects = 0;
     for (auto &s : plan)
         moves += s.kind == NozzleStep::MOVE, expects += s.kind == NozzleStep::EXPECT;
-    CHECK(moves == 3);
+    CHECK(moves == 5); // over, push on, park, up, up again after homing Z
     CHECK(expects == 2);
+    // Z homed once after the push, at the slot, before anything else
+    int homes = 0;
+    for (auto &s : plan)
+        homes += s.kind == NozzleStep::HOMEZ;
+    CHECK(homes == 1);
+    // Z current raised before the push, normal again at the end
+    std::vector<uint32_t> cur;
+    for (auto &s : plan)
+        if (s.kind == NozzleStep::CURRENT)
+            cur.push_back(s.ms);
+    CHECK(cur == (std::vector<uint32_t>{1300, 0}));
+    // normal current, but still full steps / SpreadCycle: 1 = only the mode
+    CHECK(lastOk(cmd("SET nozzle_cur 0")));
+    cur.clear();
+    for (auto &s : nozzles.plan(1))
+        if (s.kind == NozzleStep::CURRENT)
+            cur.push_back(s.ms);
+    CHECK(cur == (std::vector<uint32_t>{1, 0}));
+    for (const char *c : {"SET nozzle_fullstep 0", "SET nozzle_spread 0"})
+        CHECK(lastOk(cmd(c)));
+    for (auto &s : nozzles.plan(1))
+        CHECK(s.kind != NozzleStep::CURRENT);
+    for (const char *c : {"SET nozzle_cur 1300", "SET nozzle_fullstep 1", "SET nozzle_spread 1"})
+        CHECK(lastOk(cmd(c)));
+    // Lowest Z: refused on the wrong side, saved as the Z itself, OFF
+    CHECK(lastOk(cmd("MOVE z=-4 speed=50", 20000)));
+    CHECK(!lastOk(cmd("CAL ZMIN PASTE", 20000)));
+    CHECK(lastOk(cmd("CAL ZMIN PICK", 20000)));
+    CHECK_NEAR(settings.minZ[1], -4, 0.01);
+    CHECK(lastOk(cmd("CAL ZMIN PICK OFF")));
+    CHECK_NEAR(settings.minZ[1], -50, 0.01);
+    CHECK(lastOk(cmd("MOVE z=3 speed=50", 20000)));
+    CHECK(!lastOk(cmd("CAL ZMIN PLACE", 20000)));
+    CHECK(lastOk(cmd("CAL ZMIN PASTE", 20000)));
+    CHECK_NEAR(settings.minZ[2], 3, 0.01);
+    CHECK(lastOk(cmd("CAL ZMIN PASTE OFF")));
+    // Heights taken over from where the head stands
+    {
+        auto zTo = [](const char *z) {
+            CHECK(lastOk(cmd(std::string("MOVE z=") + z + " speed=50", 20000)));
+            cmd("WAIT", 20000);
+        };
+        auto near = [](const char *k, float v) { CHECK_NEAR(atof(Record::parse(cmd(std::string("GET ") + k)[0]).str("value").c_str()), v, 0.02); };
+        CHECK(lastOk(cmd("SET worktop_z_nozzle -10")));
+        CHECK(lastOk(cmd("SET place_min_z -7")));
+        CHECK(lastOk(cmd("SET pick_min_z -50")));
+        const float dz = nozzles.offsetZ();
+        zTo("-12");
+        CHECK(!lastOk(cmd("CAL Z PASTE", 20000)));
+        CHECK(lastOk(cmd("CAL Z NOZZLE", 20000)));
+        near("worktop_z_nozzle", -12); // absolute, as taught
+        near("place_min_z", -7);   // absolute: teaching the worktop doesn't move it
+        near("pick_min_z", -50);   // no limit stays no limit
+        CHECK(lastOk(cmd("CAL Z RACK", 20000)));
+        near("nozzle_z_pick", -12);
+        zTo("-9");
+        CHECK(lastOk(cmd("CAL Z PICK", 20000)));
+        near("pick_z", -9); // absolute
+        CHECK(lastOk(cmd("CAL Z TEST", 20000)));
+        near("test_place_z", -9);
+        CHECK(lastOk(cmd("CAL Z PARK", 20000)));
+        near("nozzle_z_drop", -9);
+        CHECK(lastOk(cmd("CAL Z SAFE", 20000)));
+        near("nozzle_z_safe", -9);
+        CHECK(lastOk(cmd("SET nozzle_z_safe 0")));
+        CHECK(lastOk(cmd("CAL Z CAMERA", 20000)));
+        near("cam_bottom_z", -9);
+        CHECK(lastOk(cmd("SET pick_min_z -8")));
+        CHECK(!lastOk(cmd("CAL Z PICK", 20000))); // below the lowest pick Z
+        near("pick_z", -9);
+        CHECK(lastOk(cmd("SET pick_min_z -50")));
+        CHECK(lastOk(cmd("SET place_min_z -50")));
+        zTo("8");
+        CHECK(!lastOk(cmd("CAL Z NOZZLE", 20000)));
+        CHECK(lastOk(cmd("CAL Z PASTE", 20000)));
+        near("worktop_z_paste", 8);
+        CHECK(!lastOk(cmd("CAL Z WHAT")));
+        // X / Y positions: taken from the motor board after it stopped, saved
+        CHECK(lastOk(cmd("MOVE x=33.5 y=44.25 speed=200", 20000)));
+        auto xy = cmd("CAL XY test_place", 20000);
+        CHECK(lastOk(xy));
+        CHECK_NEAR(settings.testPlace[0], 33.5, 0.01);
+        CHECK_NEAR(settings.testPlace[1], 44.25, 0.01);
+        CHECK_NEAR(Record::parse(xy[0]).num("x"), 33.5, 0.01);
+        CHECK(!lastOk(cmd("CAL XY nothing")));
+        CHECK(lastOk(cmd("SET test_place_x -1")));
+        CHECK(lastOk(cmd("SET test_place_y -1")));
+        zTo("0");
+        for (const char *d : {"worktop_z_paste 10", "worktop_z_nozzle -10", "pick_z -8", "test_place_z 0", "nozzle_z_pick -8", "nozzle_z_drop -8", "cam_bottom_z 0"})
+            CHECK(lastOk(cmd(std::string("SET ") + d)));
+    }
+    CHECK(lastOk(cmd("MOVE z=0 speed=50", 20000)));
     // With calibration: 3 more moves (over the bottom camera, down, up) and the measuring step
     CHECK(lastOk(cmd("SET nozzle_calibrate 1")));
     plan = nozzles.plan(1);
@@ -931,7 +2060,7 @@ static void testNozzles()
     int cals = 0;
     for (auto &s : plan)
         moves += s.kind == NozzleStep::MOVE, cals += s.kind == NozzleStep::CALIBRATE;
-    CHECK(moves == 6);
+    CHECK(moves == 8); // 5 + down to the camera height (here = travel height), over the camera, up
     CHECK(cals == 1);
 
     CHECK(lastOk(cmd("NOZZLE CHANGE CN040", 60000)));
@@ -1009,8 +2138,8 @@ int main()
         void (*fn)();
     } tests[] = {
         {"settings", testSettings}, {"settings catalog", testSettingsCatalog},       {"joystick axis", testJoystickAxis},   {"detect part", testDetectPart},
-        {"detect features", testDetectFeatures}, {"calibration maths", testCalibrationMaths}, {"lens distortion fit", testLensFit}, {"checkerboard calibration", testGridCal}, {"crash guard (soft limits)", testCrashGuard},
-        {"nozzle sensor order", testNozzleLearn}, {"pap check", testPapCheck},      {"job run (simulated machine)", testJobRun}, {"feeder teeth", testFeederTeeth}, {"nozzle changer", testNozzles}, {"feeder QR codes", testFeederQr}, {"camera lights", testLights}, {"Octopus SD card", testOctoSd}, {"load cell touch-off", testLoadcell}, {"pump connected or not", testPumpUsed},
+        {"detect features", testDetectFeatures}, {"board corners", testBoardDetect}, {"calibration maths", testCalibrationMaths}, {"lens distortion fit", testLensFit}, {"checkerboard calibration", testGridCal}, {"crash guard (soft limits)", testCrashGuard},
+        {"nozzle sensor order", testNozzleLearn}, {"pap check", testPapCheck},      {"job run (simulated machine)", testJobRun}, {"feeder teeth", testFeederTeeth}, {"nozzle changer", testNozzles}, {"feeder QR codes", testFeederQr}, {"feeder scan, asking", testFeederAsk}, {"feeder types, pockets from the dot", testFeederTypes}, {"camera lights", testLights}, {"test actions", testActions}, {"keep-out zones", testKeepout}, {"head offsets at the end of Y", testHeadsAtEdge}, {"Octopus SD card", testOctoSd}, {"load cell touch-off", testLoadcell}, {"pump connected or not", testPumpUsed}, {"find the board (LOCATE_BOARD)", testBoardLocate},
     };
     for (auto &t : tests)
     {

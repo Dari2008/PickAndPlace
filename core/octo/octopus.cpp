@@ -91,6 +91,8 @@ void fillOctoStatus(OctoStatus &s, const Record &r)
     s.lightBottom = (int)r.integer("light_bottom");
     s.inputs = (unsigned)r.integer("in");
     s.nozzleInputs = (unsigned)r.integer("noz");
+    s.loadOk = r.find("load") != nullptr;
+    s.load = r.num("load");
 }
 
 // ---- Octopus ------------------------------------------------------------------------------
@@ -134,7 +136,7 @@ void Octopus::stop()
 bool Octopus::connected() const
 {
     const uint32_t rx = lastRx_;
-    return open_ && rx != 0 && millis() - rx < 2000;
+    return open_ && rx != 0 && (int32_t)(millis() - rx) < 2000; // rx may be 1 ms ahead (| 1)
 }
 
 void Octopus::onEvent(std::function<void(const Record &)> fn)
@@ -185,11 +187,18 @@ uint64_t Octopus::send(const std::string &line, int timeoutMs)
 {
     auto r = std::make_shared<Request>();
     r->line = line;
+    std::string refused;
+    const bool allowed = !open_ || !guard_ || guard_(r->line, refused, false);
     r->timeoutMs = timeoutMs > 0 ? timeoutMs : defaultTimeout(line);
     {
         std::lock_guard<std::mutex> l(m_);
         r->id = nextId_++;
-        if (!open_)
+        if (!allowed)
+        {
+            r->done = true;
+            r->reply.error = refused;
+        }
+        else if (!open_)
         {
             r->done = true;
             r->reply.offline = true;
@@ -203,8 +212,11 @@ uint64_t Octopus::send(const std::string &line, int timeoutMs)
     return r->id;
 }
 
-void Octopus::postJog(const std::string &line)
+void Octopus::postJog(const std::string &line0)
 {
+    std::string line = line0, refused;
+    if (guard_ && !guard_(line, refused, true))
+        return;
     {
         std::lock_guard<std::mutex> l(m_);
         if (!open_)
@@ -224,8 +236,11 @@ void Octopus::postJog(const std::string &line)
     cv_.notify_all();
 }
 
-void Octopus::post(const std::string &line, int timeoutMs)
+void Octopus::post(const std::string &line0, int timeoutMs)
 {
+    std::string line = line0, refused;
+    if (guard_ && !guard_(line, refused, true))
+        return;
     {
         std::lock_guard<std::mutex> l(m_);
         if (!open_)
@@ -289,6 +304,9 @@ OctoReply Octopus::call(const std::string &line, int timeoutMs)
     cv_.wait(l, [&] { return r->done || !running_; });
     OctoReply out = r->reply;
     byId_.erase(id);
+    l.unlock();
+    if (!out.ok && rejected_ && out.error.compare(0, 8, "keep-out") != 0) // refused here: nothing changed
+        rejected_(line);
     return out;
 }
 

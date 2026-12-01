@@ -191,7 +191,7 @@ function startServer(cfg, core = new core_1.CoreLink(cfg.coreHost, cfg.corePort)
         await prev;
         try {
             const name = `.live_${cam}.jpg`;
-            const r = await core.send(`CAM ${cam} SAVE /${name}`, 5000);
+            const r = await core.send(`CAM ${cam} SAVE /${name} VIEW`, 5000);
             if (!r.ok)
                 return json(res, 503, { ok: false, error: r.error || 'no picture' });
             const data = await fs.promises.readFile(path.join(cfg.data, name));

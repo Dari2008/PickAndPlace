@@ -178,7 +178,7 @@ static void stateChip(Gfx &g, int &x, int y, const MachineStatus &s, const JobSt
         const char *t;
         uint16_t c, bg;
     } chip = {"IDLE", th::OK, th::OK_BG};
-    if (s.state == "running" || s.state == "message")
+    if (s.state == "running" || s.state == "message" || s.state == "locate")
         chip = {"RUNNING", th::ACCENT, th::ACCENT_BG};
     else if (s.state == "paused")
         chip = {"PAUSED", th::WARN, th::WARN_BG};

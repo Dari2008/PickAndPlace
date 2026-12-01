@@ -37,6 +37,8 @@ namespace commands
     // once, so they also stop a HOME / SGTEST that blocks the command loop. The line is still
     // run normally afterwards.
     void urgentLine(const std::string &line);
+    // Grows with every HALT / ESTOP: actions of several moves compare it to stop between two moves
+    uint32_t haltCount();
 
     // Visual homing (cmd_vision.cpp): top camera over the bottom camera lens, measure, SETPOS X / Y.
     // dx / dy = correction applied (mm). False + err when off, not set up or not found.
@@ -129,6 +131,7 @@ void cmdTmc(Port &, Args &);
 void cmdOcto(Port &, Args &);
 // cmd_vision.cpp: cameras, vision, vacuum sensor, joystick, calibrations
 void cmdCam(Port &, Args &);
+void cmdBoard(Port &, Args &);
 void cmdVacuum(Port &, Args &);
 void cmdJoy(Port &, Args &);
 void cmdCal(Port &, Args &);

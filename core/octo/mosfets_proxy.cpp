@@ -30,8 +30,20 @@ void Mosfets::allOff()
 void Mosfets::topLightIdle() { octo.call("LIGHT top IDLE"); }
 
 void Mosfets::enablePump(float f) { octo.call("PUMP " + std::to_string(pct(f))); }
-void Mosfets::openValve() { octo.call("VALVE ON"); }
-void Mosfets::closeValve() { octo.call("VALVE OFF"); }
+// Without a valve (valve_used 0) the pump does it: on to hold a part, off to let go. VALVE is sent anyway
+// (nothing on HE1 then), so the status still says whether the nozzle holds.
+void Mosfets::openValve()
+{
+    octo.call("VALVE ON");
+    if (!settings.valveUsed)
+        octo.call("PUMP ON"); // at pump_power
+}
+void Mosfets::closeValve()
+{
+    octo.call("VALVE OFF");
+    if (!settings.valveUsed)
+        octo.call("PUMP 0");
+}
 
 void Mosfets::setLight(bool top, float f)
 {

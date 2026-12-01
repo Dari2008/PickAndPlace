@@ -71,14 +71,26 @@ List of the jobs stored on the Pi (`~/pap-data/jobs`, uploaded via the website).
 **Delete** it. While a job runs: the current line, **Skip** (the current part), **Stop**, and **Run again**
 at the end.
 
+**Find the board** opens by itself when a job reaches `LOCATE_BOARD`: live top camera picture, the stick moves
+the camera (button held: Z). **Photo** finds the board corners in the picture; the small board on the right shows
+which of the four are found (green). Short board: one photo at each end; long board: one per corner. **Again**
+forgets them, **OK** shows position, angle and size, **Use it** goes on with the job. Back asks to stop the job.
+
 #### Feeders
 - **Auto detect**: homes E1, drives the feeder gantry along the rail, stops at every feeder sensor and reads
   the feeder's QR code with the top camera.
+- **Find feeders, ask each**: homes E1, drives to the far end of the rail. At every feeder sensor it stops and
+  asks which feeder this is: a registered one (its position is set to here; the nearest one is marked),
+  **New feeder**, or **Skip**. No QR codes needed. Once every feeder has a position it asks: continue to the end
+  of the rail, or stop.
 - **Add feeder** by hand. For each feeder:
+  - **Feeder type**: the feeder design (now: *WS2812 LED strip*, 3 parts open in its 30 mm opening) or *manual*
+  - **Teach dot**: jog the nozzle onto the feeder's dot and save: the pockets are calculated from the type
+    (every pocket completely inside the opening, counted from its back edge at the upright; advance = pockets x the type's teeth per pocket)
   - its position on the rail (E1)
-  - **Advance**: teeth of the feed wheel per advance
+  - **Advance**: sprocket holes the tape moves per advance (4 mm each)
   - **Part ID** from the QR code (tap to read it now)
-  - **Go to feeder**, **Test advance**, **Delete feeder**
+  - **Go to feeder**, **Test advance**, **Reverse feed** (one advance back, so tested tape goes back in), **Delete feeder**
 - **Pockets**: **Teach new pocket** (jog the nozzle there and save), **Move here**, **Teach again**, **Pick this
   one next**, **Delete pocket**.
 
@@ -96,7 +108,7 @@ position. The joystick jogs as well.
 If `nozzle_count` is 0, the screen says *No nozzle rack* and points to the setting.
 
 #### Cameras
-Live picture of the top or bottom camera, light on / off, **measure the part** (bottom camera), **find a
+Live picture of the top or bottom camera, light on / off, **Flip X / Flip Y / Turn 90** (how the picture is shown), **measure the part** (bottom camera), **find a
 mark** (top camera), and **save a picture**. The joystick moves the head. Anything the camera finds is outlined
 in green for 4 s: a circle around a fiducial or the nozzle tip, a rotated box around the part, a box around a
 tape pocket, the outline of a QR code.
@@ -122,11 +134,20 @@ You can also set the threshold for X2 and the **Homing current** (`home_cur`), t
 **Stop** halts the motors at once.
 
 #### Pump, valve & fans
-Switches for the vacuum pump (with **Pump power** and **Pump connected**), the valve (Octopus HE1), the head
-camera fan (FAN2), the housing fan (FAN3), the Pi housing fan (FAN4), the top camera light (FAN0) and the
+Switches for the vacuum pump (with **Pump power** and **Pump connected**), the valve (Octopus HE1), head light 2
+(FAN2, on and off with the top light), the housing fan (FAN3), the Pi housing fan (FAN4), the top camera light (FAN0) and the
 bottom camera light (NeoPixel ring). **All off** switches everything off.
 
 #### Testing
+- **Actions**: one action at a time, each with a **STOP** button. Z moves slowly.
+  - **Home all**, **Home one axis**
+  - **Nozzle height, slow**: load cell touch-off at 1 mm/s all the way from level
+  - **Check the nozzle on the head**: slot sensor, tip in the bottom camera, load cell
+  - **Change nozzle**: tap a full slot to pick that nozzle up, an empty one to put the nozzle down there; with camera and load cell check
+  - **Parts**: pick from a feeder (or **Vacuum on** and hold your own part on the nozzle), turn it to 90° over the bottom camera
+    (Z goes to the camera height first, then over the camera; it looks again after turning and turns finer), place it
+    at the test place (Calibration > Positions) with the offset measured at 90°, or all in one
+  - **Find mark**, **Paste dot**
 - **Outputs**: as above.
 - **Sensors**, all live:
   - Z flag, E-stop and feeder sensor
@@ -138,6 +159,12 @@ bottom camera light (NeoPixel ring). **All off** switches everything off.
 - **Read a QR code** wherever the top camera is looking now.
 - **Test motors**: turns X, Y, Z, E0, E1, ROT or PASTE by a set number of degrees (`test_speed_<ax>`).
 - **Homing**: homes X, Y, Z or the gantry on its own.
+- **Move with Z current**: X / Y / Z with the stick or buttons; **-** / **+** or the value set the Z motor current (50–1700 mA) while
+  the screen is open. **SpreadCycle** switches Z from StealthChop to SpreadCycle while the screen is open (needs the motion
+  board firmware from 27 Nov 2026). **Save**: always (`tmc_cur_z`) or only at the nozzle rack (`nozzle_cur`). Needs a motion board firmware with `TMC BOOST`.
+- **Check PCB position**: the board screen of `LOCATE_BOARD`, without a job. Jog the top camera over the board corners,
+  **Photo** until all four are found, **OK** shows position, angle, size and fit. Nothing is stored; Back just leaves.
+  If a job reaches `LOCATE_BOARD` while it is open, the same screen hands its result to the job.
 - **Touch**: **Calibrate** (tap 4 crosses), **Touch test** (where it sees the finger, and how hard),
   **Minimum pressure**.
 
@@ -147,7 +174,7 @@ editor, switches toggle, and choices open a list. Below the groups:
 
 | Row | What |
 |---|---|
-| Display | **Brightness**, **Screen off after** (no touch or joystick), **Screen off now**, **Turn screen 180°** (touch turns with it) |
+| Display | **Brightness**, **Screen off after** (no touch or joystick), **Screen off now**, **Turn screen 180°** (touch turns with it), **SPI speed** (clock to the panel, 4–80 MHz, `tft_spi_mhz` in ui.txt: used at once, kept only after **Keep**, else back to the old value after 5 s; shows how long a full picture takes) |
 | Touch | calibration and minimum pressure |
 | Network & website | see below |
 | Data folder | where the jobs and settings live |
@@ -217,11 +244,15 @@ from `core/ctrl/settings/catalog.cpp`; new settings are added there.
 | Setting | Key | Unit | Default | Range | What it does | Stored on |
 |---|---|---|---|---|---|---|
 | Travel speed | `travel_speed` | mm/s | 100 | 0.1 … 100000 | Moves between parts when the job sets no speed | Pi |
-| Pick height | `pick_height` | mm | 2 | -50 … 400 | Nozzle tip above the bed at a pocket | Pi |
+| Camera way in X / Y | `cam_bottom_entry_x` / `_y` | mm | -1 | -1 … 2000 | Z goes down to the camera Z here and back up here, never over the camera; -1 = where the head stands | Pi |
+| Pick Z | `pick_z` | mm | 0 | -50 … 50 | Seesaw Z at a feeder pocket, absolute as taught | Pi |
+| Lowest Z: placing | `place_min_z` | mm | -50 | -50 … 50 | Seesaw Z the nozzle never goes below on the plate (absolute, as taught); -50 = no limit | Pi |
+| Lowest Z: feeder pick | `pick_min_z` | mm | -50 | -50 … 50 | Seesaw Z the nozzle never goes below at a feeder (absolute); -50 = no limit | Pi |
+| Lowest Z: paste | `paste_min_z` | mm | -50 | -50 … 50 | Seesaw Z the paste tip never goes past, down is +Z (absolute); -50 = no limit | Pi |
 | Pick wait | `pick_ms` | ms | 150 | 0 … 60000 | After the valve opens, before lifting | Pi |
 | Place wait | `place_ms` | ms | 100 | 0 … 60000 | After the valve closes, before lifting | Pi |
-| Paste head reach | `head1_reach` | mm | 10 | 0 … 200 | Seesaw travel from level until the paste tip touches the bed | Pi |
-| Nozzle reach | `head2_reach` | mm | 10 | 0 … 200 | Seesaw travel from level until the nozzle touches the bed | Pi |
+| Worktop Z: paste tip | `worktop_z_paste` | mm | 10 | 0 … 200 | Seesaw Z where the paste tip touches the worktop (absolute) | Pi |
+| Worktop Z: nozzle | `worktop_z_nozzle` | mm | -10 | -200 … 0 | Seesaw Z where the nozzle touches the worktop (absolute) | Pi |
 | Paste tip offset X | `head1_offset_x` | mm | 0 | -200 … 200 | Paste tip relative to the nozzle | Pi |
 | Paste tip offset Y | `head1_offset_y` | mm | 0 | -200 … 200 | Paste tip relative to the nozzle | Pi |
 | Drop point X | `reject_x` | mm | -1 | -1 … 1000 | Where skipped parts are dropped; -1 = where they are | Pi |
@@ -247,7 +278,6 @@ from `core/ctrl/settings/catalog.cpp`; new settings are added there.
 | Pressure drop with a part | `vac_pick_min` | hPa | 150 | 1 … 900 | Below this the pick counts as failed | Pi |
 | Pick retries | `vac_retries` |  | 1 | 0 … 5 | Pick again this often before skipping the part | Pi |
 | Wait before checking | `vac_wait_ms` | ms | 150 | 0 … 5000 | After the valve opens | Pi |
-| Head camera fan | `cam_fan` | % | 50 | 0 … 100 | Octopus FAN2, always on (also after an e-stop) | Octopus |
 | Housing fan | `box_fan` | % | 100 | 0 … 100 | Octopus FAN3, rear fan of the control box, always on | Octopus |
 | Pi housing fan | `pi_fan` | % | 100 | 0 … 100 | Octopus FAN4, 30 mm fan of the Raspberry Pi housing, always on | Octopus |
 
@@ -256,16 +286,27 @@ from `core/ctrl/settings/catalog.cpp`; new settings are added there.
 | Setting | Key | Unit | Default | Range | What it does | Stored on |
 |---|---|---|---|---|---|---|
 | Slots in the rack | `nozzle_count` |  | 5 | 0 … 8 | 0 = no changer, max 8 | Pi |
-| Slot 1 X | `nozzle_first_x` | mm | 0 | -1000 … 2000 | Machine position of the first slot | Pi |
-| Slot 1 Y | `nozzle_first_y` | mm | 0 | -1000 … 2000 | Machine position of the first slot | Pi |
-| Last slot X | `nozzle_last_x` | mm | 0 | -1000 … 2000 | The slots between are spaced evenly | Pi |
-| Last slot Y | `nozzle_last_y` | mm | 0 | -1000 … 2000 | The slots between are spaced evenly | Pi |
+| Rack Y | `nozzle_y` | mm | 0 | -1000 … 2000 | Machine Y of every slot | Pi |
+| Slot 1 X | `nozzle_x_1` | mm | 0 | -1000 … 2000 | Machine X of this slot; 0 = not set | Pi |
+| Slot 2 X | `nozzle_x_2` | mm | 0 | -1000 … 2000 | Machine X of this slot; 0 = not set | Pi |
+| Slot 3 X | `nozzle_x_3` | mm | 0 | -1000 … 2000 | Machine X of this slot; 0 = not set | Pi |
+| Slot 4 X | `nozzle_x_4` | mm | 0 | -1000 … 2000 | Machine X of this slot; 0 = not set | Pi |
+| Slot 5 X | `nozzle_x_5` | mm | 0 | -1000 … 2000 | Machine X of this slot; 0 = not set | Pi |
+| Slot 6 X | `nozzle_x_6` | mm | 0 | -1000 … 2000 | Machine X of this slot; 0 = not set | Pi |
+| Slot 7 X | `nozzle_x_7` | mm | 0 | -1000 … 2000 | Machine X of this slot; 0 = not set | Pi |
+| Slot 8 X | `nozzle_x_8` | mm | 0 | -1000 … 2000 | Machine X of this slot; 0 = not set | Pi |
 | Push-on height | `nozzle_z_pick` | mm | -8 | -50 … 50 | Seesaw Z that pushes a nozzle on (negative = nozzle side down) | Pi |
 | Park height | `nozzle_z_drop` | mm | -8 | -50 … 50 | Seesaw Z at which a nozzle sits in its slot | Pi |
+| Push-off height | `nozzle_z_off` | mm | 0 | -50 … 50 | Putting back: in the slot from park up to this Z, the slot keeps the nozzle (flag must be clear here). Picking up: down to this Z before pushing on | Pi |
 | Travel height at the rack | `nozzle_z_safe` | mm | 0 | -50 … 50 | Seesaw Z for moving to and from the rack | Pi |
 | Slide X | `nozzle_slide_x` | mm | 0 | -50 … 50 | Sideways slide into / out of a slot; 0 = straight down and up | Pi |
 | Slide Y | `nozzle_slide_y` | mm | 0 | -50 … 50 | Sideways slide into / out of a slot | Pi |
-| Speed at the rack | `nozzle_speed` | mm/s | 5 | 0.5 … 100 | Moves into and out of the slots | Pi |
+| X / Y speed at the rack | `nozzle_speed` | mm/s | 5 | 0.1 … 100 | Sliding into and out of the slots | Pi |
+| Z speed at the rack | `nozzle_speed_z` | mm/s | 1 | 0.1 … 50 | Pushing on and off, park and travel height at the rack | Pi |
+| Check push-off with the flag | `nozzle_off_check` | | on | on / off | Putting back: at push-off height the seesaw flag must be clear; still seen, it stops (nozzle stuck, Z lost steps) | Pi |
+| Z motor current at the rack | `nozzle_cur` | mA | 1300 | 0 … 1700 | RMS, only while a nozzle is pushed on or pulled off; 0 = normal Z current | Pi |
+| Z full steps at the rack | `nozzle_fullstep` |  | 1 | 0 / 1 | While pushing on / off: real full steps (Octopus firmware from 27 Nov 2026) | Pi |
+| Z SpreadCycle at the rack | `nozzle_spread` |  | 1 | 0 / 1 | While pushing on / off: SpreadCycle instead of StealthChop, more torque, louder | Pi |
 | Pause while pushed on | `nozzle_wait_ms` | ms | 200 | 0 … 5000 |  | Pi |
 | Check with the slot sensors | `nozzle_check` |  | on | on / off | Every step of a change is checked | Pi |
 | Sensor bit 0 = nozzle present | `nozzle_sensor_invert` |  | off | on / off | Turn on if the sensors read the other way | Pi |
@@ -285,17 +326,23 @@ from `core/ctrl/settings/catalog.cpp`; new settings are added there.
 | Second touch speed | `loadcell_slow` | mm/s | 0.3 | 0.02 … 10 | Slow, precise touch: this one is measured | Pi |
 | Lift between touches | `loadcell_backoff` | mm | 0.5 | 0.1 … 10 |  | Pi |
 | Search depth | `loadcell_depth` | mm | 4 | 0.5 … 30 | How far past the expected contact it searches | Pi |
-| Trigger force | `lc_trigger` | g | 30 | 1 … 5000 | The seesaw stops at this force | Octopus |
+| Trigger force: nozzle / paste tip | `lc_trigger_nozzle / lc_trigger_paste` | g | 30 | 1 … 5000 | Touching stops at this force | Pi |
 | Scale | `lc_scale` | counts/g | 420 | -100000 … 100000 | Set by LOADCELL CAL <grams> (Sensors) | Octopus |
 
 ### Feeders
 
 | Setting | Key | Unit | Default | Range | What it does | Stored on |
 |---|---|---|---|---|---|---|
+| Advance extra | `feeder_extra_deg` | ° motor | 1 | -20 … 20 | The feed motor turns this much more on every advance (gear slack) | Pi |
 | Feed wheel teeth | `feeder_wheel_teeth` |  | 20 | 1 … 200 | Teeth of the feed wheel; feeders advance by whole teeth | Pi |
+| Feeder direction | `feeder_turn` | ° | 0 | -360 … 360 | Feeder front -> upright in machine X / Y (0 = +X): for pockets from the dot | Pi |
+| Feeder Y flipped | `feeder_mirror` |  | on | on / off | Machine Y runs against the feeder's Y (pockets from the dot) | Pi |
 | Feed motor speed | `e0_speed` | °/s | 180 | 1 … 3600 | E0 while advancing a feeder | Octopus |
 | Gantry speed | `e1_speed` | mm/s | 30 | 0.1 … 1000 | E1 in jobs | Octopus |
 | Read QR codes in auto detect | `feeder_qr` |  | on | on / off | Top camera reads each feeder's code | Pi |
+| Feeder search: fast speed | `feeder_scan_fast` | mm/s | 15 | 1 … 100 | E1 looks for the next feeder sensor at this speed | Pi |
+| Feeder search: back off | `feeder_scan_back` | mm | 5 | 1 … 30 | After the fast hit E1 goes back this far ... | Pi |
+| Feeder search: slow speed | `feeder_scan_slow` | mm/s | 2 | 0.2 … 20 | ... and finds the exact position again at this speed | Pi |
 | QR position X at E1 = 0 | `feeder_qr_x0` | mm | 0 | -1000 … 2000 | Set by Teach QR position | Pi |
 | QR position Y at E1 = 0 | `feeder_qr_y0` | mm | 0 | -1000 … 2000 | Set by Teach QR position | Pi |
 | QR moves in X per mm of E1 | `feeder_qr_dx` |  | 1 | -10 … 10 | Rail along X: 1 | Pi |
@@ -319,22 +366,28 @@ from `core/ctrl/settings/catalog.cpp`; new settings are added there.
 
 ### Bottom camera
 
+On the display, both camera groups (Settings > Bottom camera / Top camera) show the live picture above the
+settings, with the camera light on; a changed value (exposure, white balance ...) shows at once.
+
 | Setting | Key | Unit | Default | Range | What it does | Stored on |
 |---|---|---|---|---|---|---|
 | Device | `cam_bottom_dev` |  | /dev/video0 | text | /dev/video0 or better /dev/v4l/by-id/... | Pi |
 | Picture width | `cam_bottom_w` | px | 1280 | 160 … 4096 |  | Pi |
 | Picture height | `cam_bottom_h` | px | 720 | 120 … 4096 |  | Pi |
 | Exposure | `cam_bottom_exposure` |  | -1 | -1 … 10000 | -1 = automatic | Pi |
+| White balance | `cam_bottom_wb` | K | 4600 | -1, 2800 … 6500 | Fixed colour temperature, so colours stay put; -1 = automatic (a red ring drifts to orange) | Pi |
 | Detection threshold | `cam_bottom_thresh` |  | -1 | -1 … 255 | -1 = automatic | Pi |
 | Dark parts on a bright background | `cam_bottom_invert` |  | off | on / off |  | Pi |
 | Rotation direction | `cam_bottom_rot_sign` |  | 1 | -1 … 1 | +1 / -1, set by Calibration > Rotation direction | Pi |
 | Light brightness | `light_bottom` | % | 100 | 0 … 100 | NeoPixel ring while the bottom camera looks | Pi |
 | Camera position X | `cam_bottom_x` | mm | 0 | -1000 … 2000 | Head position with the nozzle over the camera | Pi |
 | Camera position Y | `cam_bottom_y` | mm | 0 | -1000 … 2000 |  | Pi |
-| Camera position Z | `cam_bottom_z` | mm | 0 | -200 … 200 | Seesaw Z for the picture | Pi |
+| Camera position Z | `cam_bottom_z` | mm | 0 | -200 … 200 | Seesaw Z for the picture. Reached first where the head stands, then over the camera (part check, nozzle offset), so the paste tip clears the frame | Pi |
 | Rotation centre X | `cam_bottom_cx` | px | -1 | -1 … 8192 | -1 = picture centre (set by the calibration) | Pi |
 | Rotation centre Y | `cam_bottom_cy` | px | -1 | -1 … 8192 |  | Pi |
 | Pixel > mm matrix | `cam_bottom_m00 / m01 / m10 / m11` |  | 0.02 / 0 / 0 / 0.02 | -10 … 10 | Scale, rotation and skew (set by the calibration) | Pi |
+| Live picture: turn | `cam_bottom_turn` | ° | 0 | 0 / 90 / 180 / 270 | Clockwise. Only what is shown, not what is measured | Pi |
+| Live picture: flip | `cam_bottom_flip_x / _flip_y` |  | off | on / off | Left / right, up / down, after the turn | Pi |
 
 ### Top camera
 
@@ -344,12 +397,15 @@ from `core/ctrl/settings/catalog.cpp`; new settings are added there.
 | Picture width | `cam_top_w` | px | 1280 | 160 … 4096 |  | Pi |
 | Picture height | `cam_top_h` | px | 720 | 120 … 4096 |  | Pi |
 | Exposure | `cam_top_exposure` |  | -1 | -1 … 10000 | -1 = automatic | Pi |
+| White balance | `cam_top_wb` | K | 4600 | -1, 2800 … 6500 | Fixed colour temperature, so colours stay put; -1 = automatic (a red ring drifts to orange) | Pi |
 | Detection threshold | `cam_top_thresh` |  | -1 | -1 … 255 | -1 = automatic | Pi |
 | Light while looking | `light_top` | % | 100 | 0 … 100 | Top light during pictures | Pi |
 | Camera offset X | `cam_top_off_x` | mm | 0 | -500 … 500 | Camera centre minus nozzle (Calibration > Top camera offset) | Pi |
 | Camera offset Y | `cam_top_off_y` | mm | 0 | -500 … 500 |  | Pi |
 | Settle time before a picture | `cam_settle_ms` | ms | 150 | 0 … 5000 |  | Pi |
 | Pixel > mm matrix | `cam_top_m00 / m01 / m10 / m11` |  | 0.02 / 0 / 0 / 0.02 | -10 … 10 | Scale, rotation and skew (set by the calibration) | Pi |
+| Live picture: turn | `cam_top_turn` | ° | 0 | 0 / 90 / 180 / 270 | Clockwise. Only what is shown, not what is measured | Pi |
+| Live picture: flip | `cam_top_flip_x / _flip_y` |  | off | on / off | Left / right, up / down, after the turn | Pi |
 
 ### Lights
 
@@ -375,9 +431,9 @@ from `core/ctrl/settings/catalog.cpp`; new settings are added there.
 | X2 trim | `x2_offset` | mm | 0 | -3 … 3 | Second X motor moves this far alone after homing, to square the gantry | Octopus |
 | Seesaw homing | `z_home` |  | flag | none / flag | Half flag on DIAG2, or level by hand | Octopus |
 | Seesaw travel | `z_travel` | mm | 40 | 1 … 500 | Search range for the flag | Octopus |
-| Flag search speed | `z_flag_speed` | mm/s | 4 | 0.1 … 100 |  | Octopus |
-| Flag slow speed | `z_flag_slow` | mm/s | 0.5 | 0.05 … 50 |  | Octopus |
-| Flag back-off | `z_flag_backoff` | mm | 2 | 0.1 … 50 |  | Octopus |
+| Flag search speed | `z_flag_speed` | mm/s | 4 | 0.1 … 100 | Not used by homing any more (only slow moves) | Octopus |
+| Flag slow speed | `z_flag_slow` | mm/s | 0.5 | 0.05 … 50 | Z homing: the flag says which side; slowly to its edge = Z 0 | Octopus |
+| Flag back-off | `z_flag_backoff` | mm | 2 | 0.1 … 50 | Started on the flag: searches the edge again within 3 x this | Octopus |
 | Gantry homing | `e1_home` |  | sensorless | none / switch / sensorless | Sensorless (DIAG jumper 6, tmc_sg_e1), or a switch on DIAG6 | Octopus |
 | Gantry homing direction | `e1_home_dir` |  | -1 | -1 … 1 | -1 = towards E1 min, +1 = towards max | Octopus |
 | Gantry homing speed | `e1_home_speed` | mm/s | 20 | 0.1 … 500 |  | Octopus |

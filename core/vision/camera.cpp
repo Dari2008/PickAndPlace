@@ -31,6 +31,60 @@ void Cameras::setSimQr(const std::string &text)
     g_simQr = text;
 }
 
+static std::atomic<float> g_simShiftX{0}, g_simShiftY{0};
+void Cameras::setSimShift(float x, float y) { g_simShiftX = x, g_simShiftY = y; }
+static std::atomic<float> g_simNozzleDeg{0};
+void Cameras::setSimNozzleAngle(float deg) { g_simNozzleDeg = deg; }
+
+// ---- simulated board (top camera) ----
+static std::mutex g_simBoardM;
+static bool g_simBoardOn = false;
+static float g_simBoard[4][2], g_simView[2] = {0, 0}, g_simM[4] = {0.02f, 0, 0, 0.02f};
+void Cameras::setSimBoard(bool on, const float corners[4][2])
+{
+    std::lock_guard<std::mutex> l(g_simBoardM);
+    g_simBoardOn = on && corners;
+    if (corners)
+        memcpy(g_simBoard, corners, sizeof(g_simBoard));
+}
+void Cameras::setSimTopView(float x, float y, const float m[4])
+{
+    std::lock_guard<std::mutex> l(g_simBoardM);
+    g_simView[0] = x, g_simView[1] = y;
+    memcpy(g_simM, m, sizeof(g_simM));
+}
+
+// The board as seen from (g_simView): every pixel inside the four corners (convex, machine mm)
+static bool drawSimBoard(Gray &g)
+{
+    float c[4][2], v[2], m[4];
+    {
+        std::lock_guard<std::mutex> l(g_simBoardM);
+        if (!g_simBoardOn)
+            return false;
+        memcpy(c, g_simBoard, sizeof(c));
+        memcpy(v, g_simView, sizeof(v));
+        memcpy(m, g_simM, sizeof(m));
+    }
+    const float cx = g.w / 2.0f, cy = g.h / 2.0f;
+    for (int y = 0; y < g.h; y++)
+        for (int x = 0; x < g.w; x++)
+        {
+            const float px = x - cx, py = y - cy;
+            const float mx = v[0] + m[0] * px + m[1] * py, my = v[1] + m[2] * px + m[3] * py;
+            int side = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                const float *a = c[i], *b = c[(i + 1) % 4];
+                const float cr = (b[0] - a[0]) * (my - a[1]) - (b[1] - a[1]) * (mx - a[0]);
+                side += cr >= 0 ? 1 : -1;
+            }
+            if (side == 4 || side == -4)
+                g.at(x, y) = 150;
+        }
+    return true;
+}
+
 // Black modules on a white square, centred, `px` pixels per module
 static bool drawQr(Gray &g, const std::string &text, int px)
 {
@@ -109,14 +163,34 @@ std::vector<uint8_t> frameRgb(const Frame &f, int w, int h)
     return rgb;
 }
 
+void applyView(std::vector<uint8_t> &rgb, int &w, int &h, const PictureView &v)
+{
+    const int turn = ((v.turn / 90) % 4 + 4) % 4;
+    if (!turn && !v.flipX && !v.flipY)
+        return;
+    const int nw = turn & 1 ? h : w, nh = turn & 1 ? w : h;
+    std::vector<uint8_t> o(rgb.size());
+    for (int y = 0; y < nh; y++)
+        for (int x = 0; x < nw; x++)
+        {
+            const int tx = v.flipX ? nw - 1 - x : x, ty = v.flipY ? nh - 1 - y : y;
+            const int sx = turn == 0 ? tx : turn == 1 ? ty : turn == 2 ? w - 1 - tx : w - 1 - ty;
+            const int sy = turn == 0 ? ty : turn == 1 ? h - 1 - tx : turn == 2 ? h - 1 - ty : tx;
+            memcpy(&o[((size_t)y * nw + x) * 3], &rgb[((size_t)sy * w + sx) * 3], 3);
+        }
+    rgb.swap(o);
+    w = nw, h = nh;
+}
+
 // ---- one camera -----------------------------------------------------------------------------
-bool CameraDev::open(const std::string &dev, int w, int h, float exposure, bool simulate, int simKind)
+bool CameraDev::open(const std::string &dev, int w, int h, float exposure, bool simulate, int simKind, float wb)
 {
     close();
     dev_ = dev;
     w_ = w;
     h_ = h;
     exposure_ = exposure;
+    wb_ = wb;
     simKind_ = simKind;
     sim_ = simulate;
     {
@@ -147,6 +221,25 @@ void CameraDev::setExposure(float exposure)
     {
         c.id = V4L2_CID_EXPOSURE_ABSOLUTE;
         c.value = (int)exposure;
+        xioctl(fd_, VIDIOC_S_CTRL, &c);
+    }
+}
+
+// Automatic white balance pulls a strongly coloured picture (red ring light) towards grey: red turns orange
+// after a few seconds. Fixed: the colours stay as the light makes them.
+void CameraDev::setWhiteBalance(float k)
+{
+    wb_ = k;
+    if (fd_ < 0)
+        return;
+    v4l2_control c{};
+    c.id = V4L2_CID_AUTO_WHITE_BALANCE;
+    c.value = k < 0 ? 1 : 0;
+    xioctl(fd_, VIDIOC_S_CTRL, &c);
+    if (k > 0)
+    {
+        c.id = V4L2_CID_WHITE_BALANCE_TEMPERATURE;
+        c.value = (int)k;
         xioctl(fd_, VIDIOC_S_CTRL, &c);
     }
 }
@@ -198,6 +291,7 @@ bool CameraDev::startV4l2()
         c.value = (int)exposure_;
         xioctl(fd_, VIDIOC_S_CTRL, &c);
     }
+    setWhiteBalance(wb_);
 
     v4l2_requestbuffers req{};
     req.count = 4;
@@ -269,7 +363,15 @@ void CameraDev::simFrame(Frame &f)
         qr = g_simQr;
     }
     if (simKind_ == 0)
-        fillRotRect(g, cx, cy, a[3], a[4], a[2], 210);
+    {
+        // the part turns with the nozzle around the picture centre (its offset too)
+        const float t = g_simNozzleDeg * 3.14159265f / 180.0f, c = cosf(t), s = sinf(t);
+        const float ox = a[0] * c - a[1] * s, oy = a[0] * s + a[1] * c;
+        fillRotRect(g, w_ / 2.0f + ox + g_simShiftX, h_ / 2.0f + oy + g_simShiftY, a[3], a[4], a[2] + g_simNozzleDeg, 210);
+    }
+    else if (drawSimBoard(g))
+    {
+    }
     else if (qr.empty() || !drawQr(g, qr, std::max(3, std::min(w_, h_) / 90)))
         fillCircle(g, cx, cy, a[2], 220);
     for (auto &p : g.px)
@@ -354,19 +456,27 @@ bool CameraDev::latest(Frame &out)
 }
 
 // ---- both cameras -------------------------------------------------------------------------------
-void Cameras::configure(int cam, const std::string &dev, int w, int h, float exposure)
+void Cameras::configure(int cam, const std::string &dev, int w, int h, float exposure, float wb)
 {
     if (cam < 0 || cam > 1)
         return;
     std::lock_guard<std::mutex> l(m_);
     if (dev == cfgDev_[cam] && w == cfgW_[cam] && h == cfgH_[cam] && exposure == cfgExp_[cam] && dev_[cam].isOpen())
+    {
+        if (wb != cfgWb_[cam]) // white balance only: no reopening
+        {
+            cfgWb_[cam] = wb;
+            dev_[cam].setWhiteBalance(wb);
+        }
         return;
+    }
+    cfgWb_[cam] = wb;
     cfgDev_[cam] = dev;
     cfgW_[cam] = w;
     cfgH_[cam] = h;
     cfgExp_[cam] = exposure;
     const bool simulate = sim_ && access(dev.c_str(), F_OK) != 0;
-    dev_[cam].open(dev, w, h, exposure, simulate, cam);
+    dev_[cam].open(dev, w, h, exposure, simulate, cam, wb);
 }
 
 bool Cameras::available(int cam) { return cam >= 0 && cam <= 1 && dev_[cam].isOpen(); }
@@ -444,7 +554,8 @@ void Cameras::setOverlay(int cam, const Overlay &o)
     overlay_[cam] = o;
 }
 
-std::string Cameras::jpeg(int cam, int quality, int maxWidth, bool crosshair, float cx, float cy, bool overlay)
+std::string Cameras::jpeg(int cam, int quality, int maxWidth, bool crosshair, float cx, float cy, bool overlay,
+                          const PictureView &view)
 {
     Frame f;
     if (!latest(cam, f))
@@ -464,6 +575,7 @@ std::string Cameras::jpeg(int cam, int quality, int maxWidth, bool crosshair, fl
     }
     if (overlay)
         drawOverlay(cam, f, rgb, w, h);
+    applyView(rgb, w, h, view);
     return encodeJpeg(rgb, w, h, quality);
 }
 
@@ -506,6 +618,13 @@ void Cameras::drawOverlay(int cam, const Frame &f, std::vector<uint8_t> &rgb, in
             drawPoly(rgb, w, h, q, 4, r, g, b);
             break;
         }
+        case Overlay::POINTS:
+            for (int i = 0; i < o.n && i < 4; i++)
+            {
+                drawCircle(rgb, w, h, o.quad[i].x * sx, o.quad[i].y * sy, 10, r, g, b);
+                drawCross(rgb, w, h, (int)(o.quad[i].x * sx), (int)(o.quad[i].y * sy), 6, r, g, b);
+            }
+            break;
         default:
             break;
         }

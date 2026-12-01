@@ -54,10 +54,10 @@ void PumpScreen::draw(Gfx &g)
     rows[2].label = "Pump connected", rows[2].toggle = s.pumpUsed;
     rows[2].sub = s.pumpUsed ? "off = no pump: jobs run without it" : "off: PUMP keeps FAN5 off";
     rows[3].label = "Valve", rows[3].sub = "Octopus HE1", rows[3].toggle = s.valve;
-    rows[4].label = "Head camera fan", rows[4].value = machine.setting("cam_fan", "50") + " %", rows[4].sub = "Octopus FAN2 · always on";
+    rows[4].label = "Head light 2", rows[4].sub = "FAN2 · on and off with the top camera light", rows[4].toggle = s.lightTop > 0;
     rows[5].label = "Housing fan", rows[5].value = machine.setting("box_fan", "100") + " %", rows[5].sub = "Octopus FAN3 · always on";
     rows[6].label = "Pi housing fan", rows[6].value = machine.setting("pi_fan", "100") + " %", rows[6].sub = "Octopus FAN4 · always on";
-    rows[7].label = "Top camera light", rows[7].sub = "FAN0 · always on, dark while the bottom light is on";
+    rows[7].label = "Top camera light", rows[7].sub = "FAN0 + FAN2 · always on, dark while the bottom light is on";
     rows[7].toggle = s.lightTop > 0;
     rows[8].label = "Bottom camera light", rows[8].sub = "NeoPixel ring on the RGB header", rows[8].toggle = s.lightBottom > 0;
     rows[9].label = "All off", rows[9].icon = Icon::Power, rows[9].iconColor = th::BAD;
@@ -92,14 +92,16 @@ void PumpScreen::action(uint16_t id)
     case 3:
         ui.send(s.valve ? "VALVE OFF" : "VALVE ON");
         break;
-    case 4:
+    case 4: // follows the top light
+        ui.send(s.lightTop > 0 ? "LIGHT top OFF" : "LIGHT top IDLE");
+        break;
     case 5:
     case 6:
     {
-        static const char *const KEYS[] = {"cam_fan", "box_fan", "pi_fan"}, *const NAMES[] = {"Head camera fan", "Housing fan", "Pi housing fan"};
-        const int k = id - PU_ROWS - 4;
+        static const char *const KEYS[] = {"box_fan", "pi_fan"}, *const NAMES[] = {"Housing fan", "Pi housing fan"};
+        const int k = id - PU_ROWS - 5;
         const char *key = KEYS[k];
-        const char *def = k == 0 ? "50" : "100";
+        const char *def = "100";
         numberEditor.open(percentSpec(NAMES[k], "always on, saved",
                                       atof(machine.setting(key, def).c_str())),
                           [key](float v) {
@@ -134,14 +136,17 @@ void TestingScreen::draw(Gfx &g)
 {
     g.background();
     g.titleBar("Testing");
-    std::vector<Row> rows(7);
-    rows[0].icon = Icon::Pump, rows[0].label = "Outputs", rows[0].sub = "pump, valve, fans", rows[0].chev = true;
-    rows[1].icon = Icon::Sensor, rows[1].label = "Sensors", rows[1].sub = "switches, stall, vacuum, nozzles, joystick", rows[1].chev = true;
-    rows[2].icon = Icon::Sensor, rows[2].label = "Read a QR code", rows[2].sub = "top camera, where it looks now";
-    rows[3].icon = Icon::Sensor, rows[3].label = "Live cameras", rows[3].sub = "top and bottom camera picture", rows[3].chev = true;
-    rows[4].icon = Icon::Motor, rows[4].label = "Test motors", rows[4].sub = "X Y Z E0 E1 ROT PASTE by degrees", rows[4].chev = true;
-    rows[5].icon = Icon::Home, rows[5].label = "Homing", rows[5].sub = "home X, Y, Z or the gantry on its own", rows[5].chev = true;
-    rows[6].icon = Icon::Power, rows[6].iconColor = th::BAD, rows[6].label = "All off", rows[6].sub = "outputs off, motion stopped";
+    std::vector<Row> rows(10);
+    rows[0].icon = Icon::Play, rows[0].label = "Actions", rows[0].sub = "homing, nozzle height, nozzle change, parts", rows[0].chev = true;
+    rows[1].icon = Icon::Pump, rows[1].label = "Outputs", rows[1].sub = "pump, valve, fans", rows[1].chev = true;
+    rows[2].icon = Icon::Sensor, rows[2].label = "Sensors", rows[2].sub = "switches, stall, vacuum, nozzles, joystick", rows[2].chev = true;
+    rows[3].icon = Icon::Sensor, rows[3].label = "Read a QR code", rows[3].sub = "top camera, where it looks now";
+    rows[4].icon = Icon::Sensor, rows[4].label = "Live cameras", rows[4].sub = "top and bottom camera picture", rows[4].chev = true;
+    rows[5].icon = Icon::Motor, rows[5].label = "Test motors", rows[5].sub = "X Y Z E0 E1 ROT PASTE by degrees", rows[5].chev = true;
+    rows[6].icon = Icon::Home, rows[6].label = "Homing", rows[6].sub = "home X, Y, Z or the gantry on its own", rows[6].chev = true;
+    rows[7].icon = Icon::Move, rows[7].label = "Move with Z current", rows[7].sub = "X / Y / Z by hand, set the Z motor current", rows[7].chev = true;
+    rows[8].icon = Icon::Sensor, rows[8].label = "Check PCB position", rows[8].sub = "top camera: board corners -> position, angle, size", rows[8].chev = true;
+    rows[9].icon = Icon::Power, rows[9].iconColor = th::BAD, rows[9].label = "All off", rows[9].sub = "outputs off, motion stopped";
     list_.draw(g, T_ROWS, rows, 25, 35);
 }
 
@@ -150,28 +155,37 @@ void TestingScreen::action(uint16_t id)
     switch (id - T_ROWS)
     {
     case 0:
-        ui.push(&pumpScreen);
+        ui.push(&actionsScreen);
         break;
     case 1:
-        ui.push(&sensorsScreen);
+        ui.push(&pumpScreen);
         break;
     case 2:
+        ui.push(&sensorsScreen);
+        break;
+    case 3:
         ui.toast("Reading ...", th::ACCENT);
         ui.send("CAM top QR", [](const Reply &r) {
             if (r.ok && !r.records.empty())
                 ui.toast("QR: " + r.records[0].str("text"));
         });
         break;
-    case 3:
+    case 4:
         camerasScreen.open(1);
         break;
-    case 4:
+    case 5:
         ui.push(&motorTestScreen);
         break;
-    case 5:
+    case 6:
         ui.push(&homeAxesScreen);
         break;
-    case 6:
+    case 7:
+        ui.push(&zCurrentScreen);
+        break;
+    case 8:
+        boardScreen.openTest();
+        break;
+    case 9:
         ui.send("HALT", nullptr, false);
         allOff();
         break;
@@ -190,19 +204,31 @@ static const SensorInput SWITCHES[] = {
 static const SensorInput STALLS[] = {
     {"x_min", "X stall", "DIAG0"}, {"x2_min", "X2 stall", "DIAG1"}, {"e1_home", "Gantry stall", "DIAG6"}, {"y_min", "Y stall", "DIAG7"}};
 
+// Switches and the load cell (one short SENSORS) as fast as they answer, every 60 ms; vacuum, stick,
+// nozzles and the load cell's sample rate every 500 ms
 void SensorsScreen::tick()
 {
-    if (waiting_ || millis() - lastPoll_ < 300)
-        return;
-    lastPoll_ = millis();
-    waiting_ = 4;
     auto first = [](const Reply &r, const char *type) {
         for (auto &rec : r.records)
             if (rec.type == type)
                 return rec;
         return Record();
     };
-    ui.send("SENSORS", [this, first](const Reply &r) { waiting_--; if (r.ok) sensors_ = first(r, "sensors"); }, false, false);
+    if (!fastWaiting_ && millis() - lastFast_ >= 60)
+    {
+        lastFast_ = millis();
+        fastWaiting_ = true;
+        ui.send("SENSORS", [this, first](const Reply &r) {
+            fastWaiting_ = false;
+            if (r.ok)
+                sensors_ = first(r, "sensors");
+        }, false, false);
+    }
+    if (waiting_ || millis() - lastPoll_ < 500)
+        return;
+    lastPoll_ = millis();
+    waiting_ = 4;
+    ui.send("LOADCELL", [this, first](const Reply &r) { waiting_--; if (r.ok) loadcell_ = first(r, "loadcell"); }, false, false);
     ui.send("VACUUM", [this, first](const Reply &r) { waiting_--; if (r.ok) vacuum_ = first(r, "vacuum"); }, false, false);
     ui.send("JOY", [this, first](const Reply &r) { waiting_--; if (r.ok) joy_ = first(r, "joy"); }, false, false);
     ui.send("NOZZLES", [this](const Reply &r) {
@@ -251,6 +277,11 @@ void SensorsScreen::draw(Gfx &g)
         header("Load cell");
         Row r;
         r.icon = Icon::Sensor, r.label = "Force on the pad", r.sub = "HX711 on EXP1";
+        if (loadcell_.find("rate"))
+        {
+            snprintf(t, sizeof(t), "HX711 on EXP1 · %.0f readings/s", loadcell_.num("rate"));
+            r.sub = t;
+        }
         if (!sensors_.flag("lc"))
             r.value = "not found", r.valueColor = th::WARN;
         else

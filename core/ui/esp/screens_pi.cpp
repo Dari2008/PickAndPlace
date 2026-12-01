@@ -3,6 +3,7 @@
 #include "../hw/input.h"
 #include "../../vision/camera.h"
 #include "../../ctrl/protocol/commands.h"
+#include "../../ctrl/keepout.h"
 
 #include <cmath>
 
@@ -20,14 +21,24 @@ static const char *CAM_NAME[] = {"bottom", "top"};
 // that speed and blends it into one smooth motion. Released: one "JOGV ... 0" stops it (and the board
 // stops by itself 300 ms after the last JOGV). Speed grows with the deflection (squared: fine near the
 // centre, joy_jog_speed at full deflection).
-void stickJog(int axis)
+// Button held: no "back" and no click from it once it is down longer than a click or the stick is clearly out
+static void keepButton()
+{
+    const uint32_t holdMs = (uint32_t)atoi(machine.setting("joy_hold_ms", "800").c_str());
+    const uint32_t clickMs = std::min<uint32_t>(300, std::max<uint32_t>(200, holdMs) - 100); // before "back" fires
+    if (input.buttonDown() && (input.heldMs() >= clickMs || fabsf(input.stick().y) >= 0.2f))
+        input.useButton();
+}
+
+void stickJog(int axis, bool stop)
 {
     static uint32_t last = 0;
     static bool moving = false;
     static int movingAxis = 0;
     const JoyState j = input.stick();
     const bool xy = axis < 0;
-    const bool out = fabsf(j.y) >= 0.01f || (xy && fabsf(j.x) >= 0.01f);
+    keepButton();
+    const bool out = !stop && (fabsf(j.y) >= 0.01f || (xy && fabsf(j.x) >= 0.01f));
     if (!out || (moving && movingAxis != (xy ? -1 : axis)))
     {
         if (moving)
@@ -44,6 +55,11 @@ void stickJog(int axis)
     const float vmax = std::max(0.1f, (float)atof(machine.setting("joy_jog_speed", "50").c_str())) *
                        (machine.status().homed ? 1.0f : 0.3f);
     auto curve = [](float v) { return v * fabsf(v); };
+    // mm/s; at least MIN_SPEED, so every axis moves as soon as the stick is out of the dead zone
+    auto speedOf = [&](float v, float full) {
+        static const float MIN_SPEED = 0.1f;
+        return fabsf(v) < 0.01f ? 0.0f : copysignf(std::max(MIN_SPEED, fabsf(curve(v)) * full), v);
+    };
     char cmd[80];
     if (axis == 4)
     {
@@ -57,13 +73,38 @@ void stickJog(int axis)
         // joy_jog_invert_x / _y: only the axis movement, the stick itself (menus) stays as it is
         const float sx = machine.setting("joy_jog_invert_x", "0") == "1" ? -1.0f : 1.0f;
         const float sy = machine.setting("joy_jog_invert_y", "0") == "1" ? -1.0f : 1.0f;
-        snprintf(cmd, sizeof(cmd), "JOGV x=%.2f y=%.2f", sx * curve(j.x) * vmax, sy * curve(j.y) * vmax);
+        snprintf(cmd, sizeof(cmd), "JOGV x=%.2f y=%.2f", sx * speedOf(j.x, vmax), sy * speedOf(j.y, vmax));
     }
     else
-        snprintf(cmd, sizeof(cmd), "JOGV %s=%.2f", axis == 2 ? "z" : "e1", curve(j.y) * vmax * (axis == 2 ? 0.3f : 1));
+        snprintf(cmd, sizeof(cmd), "JOGV %s=%.2f", axis == 2 ? "z" : "e1", speedOf(j.y, vmax * (axis == 2 ? 0.3f : 1)));
     moving = true;
     movingAxis = xy ? -1 : axis;
     commands::jogVelocity(cmd);
+    // Stopped at a keep-out zone: say so, not with every line
+    static uint32_t told = 0;
+    const uint32_t at = keepout.blockedAt();
+    if (at && (int32_t)(millis() - at) < 100 && (!told || millis() - told > 3000))
+    {
+        told = millis();
+        ui.toast(keepout.blockedBy(), th::WARN);
+    }
+}
+
+// Button held: Z. Let go with the stick still out: nothing moves until it was back in the centre (no X / Y
+// jump out of a Z move).
+void stickJogXYZ()
+{
+    static bool recentre = false;
+    const JoyState j = input.stick();
+    if (input.buttonDown())
+    {
+        recentre = true;
+        stickJog(2);
+        return;
+    }
+    if (fabsf(j.x) < 0.01f && fabsf(j.y) < 0.01f)
+        recentre = false;
+    stickJog(-1, recentre);
 }
 
 // Fields of a record as "key value, key value" (calibration results)
@@ -82,8 +123,22 @@ enum
     CAM_SWITCH = 1,
     CAM_LIGHT,
     CAM_MEASURE,
-    CAM_SAVE
+    CAM_SAVE,
+    CAM_FLIP_X,
+    CAM_FLIP_Y,
+    CAM_TURN
 };
+
+static std::string viewKey(int cam, const char *what) { return std::string("cam_") + CAM_NAME[cam ? 1 : 0] + what; }
+
+static PictureView pictureView(int cam)
+{
+    PictureView v;
+    v.turn = atoi(machine.setting(viewKey(cam, "_turn").c_str(), "0").c_str());
+    v.flipX = machine.setting(viewKey(cam, "_flip_x").c_str(), "0") == "1";
+    v.flipY = machine.setting(viewKey(cam, "_flip_y").c_str(), "0") == "1";
+    return v;
+}
 
 void CamerasScreen::open(int cam)
 {
@@ -156,6 +211,20 @@ void CamerasScreen::action(uint16_t id)
                     result_ = t;
         });
         break;
+    case CAM_FLIP_X:
+    case CAM_FLIP_Y:
+    case CAM_TURN:
+    {
+        const PictureView v = pictureView(cam_);
+        const std::string set = "SET " + (id == CAM_TURN   ? viewKey(cam_, "_turn ") + std::to_string((v.turn / 90 * 90 + 90) % 360)
+                                          : id == CAM_FLIP_X ? viewKey(cam_, "_flip_x ") + (v.flipX ? "0" : "1")
+                                                             : viewKey(cam_, "_flip_y ") + (v.flipY ? "0" : "1"));
+        ui.send(set, [](const Reply &) {
+            machine.refreshSettings();
+            ui.redraw();
+        });
+        break;
+    }
     case CAM_SAVE:
     {
         const std::string path = std::string("/captures/") + CAM_NAME[cam_] + "-" + std::to_string(millis()) + ".jpg";
@@ -174,13 +243,18 @@ void drawCameraPicture(Gfx &g, int cam, int bx, int by, int bw, int bh, std::vec
     Frame f;
     if (cams.latest(cam, f) && !f.gray.empty())
     {
+        const PictureView view = pictureView(cam);
+        const bool side = (view.turn / 90) & 1; // turned by 90 / 270: fit it the other way round
         int pw = g.pw(bx, bw), ph = g.ph(by, bh);
+        if (side)
+            std::swap(pw, ph);
         if ((long)f.gray.w * ph > (long)f.gray.h * pw)
             ph = pw * f.gray.h / f.gray.w;
         else
             pw = ph * f.gray.w / f.gray.h;
         std::vector<uint8_t> rgb = frameRgb(f, pw, ph);
         cams.drawOverlay(cam, f, rgb, pw, ph); // green outline of what the camera just found
+        applyView(rgb, pw, ph, view);
         px_.resize((size_t)pw * ph);
         for (size_t i = 0; i < px_.size(); i++)
             px_[i] = (uint16_t)(((rgb[i * 3] & 0xF8) << 8) | ((rgb[i * 3 + 1] & 0xFC) << 3) | (rgb[i * 3 + 2] >> 3));
@@ -209,18 +283,22 @@ void CamerasScreen::draw(Gfx &g)
     drawCameraPicture(g, cam_, 4, 28, 212, 160, px_); // newest frame, crosshair in the centre
 
     const bool light = (cam_ ? s.lightTop : s.lightBottom) > 0;
-    g.button(CAM_SWITCH, cam_ ? "Bottom" : "Top", 222, 30, 94, 34, Kind::Normal, Icon::Refresh, Font::Small);
+    g.button(CAM_SWITCH, cam_ ? "Bottom" : "Top", 222, 28, 94, 26, Kind::Normal, Icon::Refresh, Font::Small);
     const char *lname = !light ? "Light off" : cam_ ? "Light on" : light_ == 2 ? "Light: part" : "Light: cal";
-    g.button(CAM_LIGHT, lname, 222, 70, 94, 34, light ? Kind::Primary : Kind::Normal, Icon::None, Font::Small);
-    g.button(CAM_MEASURE, cam_ ? "Find mark" : "Measure", 222, 110, 94, 34, Kind::Normal, Icon::Check, Font::Small);
-    g.button(CAM_SAVE, "Save", 222, 150, 94, 34, Kind::Normal, Icon::File, Font::Small);
+    g.button(CAM_LIGHT, lname, 222, 57, 94, 26, light ? Kind::Primary : Kind::Normal, Icon::None, Font::Small);
+    g.button(CAM_MEASURE, cam_ ? "Find mark" : "Measure", 222, 86, 94, 26, Kind::Normal, Icon::Check, Font::Small);
+    g.button(CAM_SAVE, "Save", 222, 115, 94, 26, Kind::Normal, Icon::File, Font::Small);
+    const PictureView view = pictureView(cam_);
+    g.button(CAM_FLIP_X, "Flip X", 222, 144, 46, 26, view.flipX ? Kind::Primary : Kind::Normal, Icon::None, Font::Small);
+    g.button(CAM_FLIP_Y, "Flip Y", 270, 144, 46, 26, view.flipY ? Kind::Primary : Kind::Normal, Icon::None, Font::Small);
+    g.button(CAM_TURN, "Turn 90", 222, 173, 94, 26, view.turn ? Kind::Primary : Kind::Normal, Icon::Refresh, Font::Small);
 
     char pos[64];
     snprintf(pos, sizeof(pos), "X %.2f  Y %.2f  Z %.2f", s.x, s.y, s.z);
     g.text(pos, 8, 198, Font::Small, th::TEXT);
     if (!result_.empty())
         g.text(result_, 8, 214, Font::Small, th::ACCENT);
-    g.hint("stick: move the head · press: other camera");
+    g.hint("stick: X / Y · pressed: Z · click: other camera");
 }
 
 // ---------------------------------------------------------------- calibration
@@ -244,7 +322,7 @@ void CalibrationScreen::draw(Gfx &g)
 {
     g.background();
     g.titleBar("Calibration");
-    std::vector<Row> rows(13);
+    std::vector<Row> rows(14);
     rows[0].icon = Icon::Home, rows[0].label = "Sensorless homing", rows[0].sub = "measure, set the stall threshold, test";
     rows[1].icon = Icon::Move, rows[1].label = "Axis length", rows[1].sub = "how far X, Y or the gantry can travel";
     rows[2].icon = Icon::Move, rows[2].label = "Positions", rows[2].sub = "camera, load cell, nozzle slots, drop point";
@@ -260,7 +338,8 @@ void CalibrationScreen::draw(Gfx &g)
     rows[10].icon = Icon::Sensor, rows[10].label = "Live cameras", rows[10].sub = "picture, lights, jog with the stick";
     rows[11].icon = Icon::Move, rows[11].label = "Move / teach", rows[11].sub = "jog the head with the stick";
     rows[12].icon = Icon::Gear, rows[12].label = "All values", rows[12].sub = "cam_*, vac_*, joy_*, vision_* in Settings";
-    for (int i = 0; i < 12; i++)
+    rows[13].icon = Icon::Warn, rows[13].label = "Keep-out zones", rows[13].sub = "where a low nozzle or paste tip may not go";
+    for (int i = 0; i < 14; i++)
         rows[i].chev = true;
     list_.draw(g, CAL_ROWS, rows);
 }
@@ -336,6 +415,9 @@ void CalibrationScreen::action(uint16_t id)
         break;
     case 12:
         ui.push(&settingsScreen);
+        break;
+    case 13:
+        ui.push(&keepoutScreen);
         break;
     }
 }

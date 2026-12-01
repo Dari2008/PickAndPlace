@@ -31,6 +31,10 @@ public:
     int rotation() const { return rot_; }
     void setRotation(int r); // 1 or 3 (saved)
     void setBacklight(bool on);
+    // SPI clock of the panel, MHz (tft_spi_mhz). save = false: only until the next start (try it first)
+    int spiMhz() const { return mhz_; }
+    void setSpiMhz(int mhz, bool save);
+    uint32_t frameMs() const { return frameMs_; } // how long the last large repaint took over SPI
 
 private:
     void command(uint8_t c, const uint8_t *data = nullptr, size_t n = 0);
@@ -42,6 +46,8 @@ private:
     GpioLine dc_, rst_, bl_;
     int rot_ = DISPLAY_ROTATION;
     bool bgr_ = true, invert_ = false;
+    int mhz_ = TFT_SPI_HZ / 1000000;
+    uint32_t frameMs_ = 0;
     std::mutex fbm_;
     std::vector<uint8_t> fb_ = std::vector<uint8_t>((size_t)SCREEN_W * SCREEN_H * 3, 0); // RGB888
     std::vector<uint8_t> tx_;

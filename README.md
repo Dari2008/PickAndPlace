@@ -173,7 +173,7 @@ The Octopus connectors pin by pin.
 - Joystick left → back
 - Joystick button → press
 - Hold the joystick button → back
-- Joystick on Move / Teach / Cameras → jog X / Y (button switches to Z / E1)
+- Joystick on Move / Teach / Cameras → jog X / Y, with the button held: Z
 
 ### Website
 - `http://pickandplace.local`

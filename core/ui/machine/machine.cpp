@@ -66,8 +66,13 @@ FeederInfo feederFrom(const Record &r)
     f.pos = r.num("pos");
     f.advance = r.num("advance");
     f.teeth = (int)r.integer("teeth");
+    f.partHeight = r.num("part_height");
     f.next = r.integer("next", 1);
     f.pocketCount = r.integer("pockets");
+    f.type = r.str("type");
+    f.hasDot = r.flag("dot");
+    f.dotX = r.num("dot_x");
+    f.dotY = r.num("dot_y");
     return f;
 }
 
@@ -128,6 +133,11 @@ void Machine::handle(const Record &e)
                 scan_.count = e.integer("count");
             if (e.find("e1"))
                 scan_.e1 = e.num("e1");
+            if (state == "asking")
+            {
+                scan_.askPos = e.num("pos");
+                scan_.near = (int)e.integer("near");
+            }
             if (e.find("name"))
                 scan_.last = e.str("name");
             if (e.find("error"))

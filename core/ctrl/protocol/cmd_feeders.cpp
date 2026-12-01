@@ -4,6 +4,7 @@
 #include "../feeder_scan.h"
 #include "../job/runner.h"
 #include "../settings/feeder_store.h"
+#include "../settings/feeder_types.h"
 #include "../settings/general_settings.h"
 #include "../settings/storage.h"
 
@@ -18,10 +19,30 @@ static void printFeeder(Print &p, const Feeder &f)
     out::flt(p, PSTR("pos"), f.feederPos, 2);
     out::flt(p, PSTR("advance"), FeederStore::advanceDeg(f), 2); // the angle actually turned
     out::num(p, PSTR("teeth"), f.teeth);
+    out::flt(p, PSTR("part_height"), f.partHeight, 2);
     out::num(p, PSTR("next"), f.next);
     out::num(p, PSTR("pockets"), f.pocketCount);
     out::str(p, PSTR("tag"), f.tag);
+    out::str(p, PSTR("type"), f.type);
+    out::num(p, PSTR("dot"), f.hasDot);
+    if (f.hasDot)
+    {
+        out::flt(p, PSTR("dot_x"), f.dot[0], 2);
+        out::flt(p, PSTR("dot_y"), f.dot[1], 2);
+    }
     p.println();
+}
+
+static void printPockets(Print &p, const Feeder &f)
+{
+    for (uint8_t i = 0; i < f.pocketCount; i++)
+    {
+        out::rec(p, PSTR("pocket"));
+        out::num(p, PSTR("i"), i + 1);
+        out::flt(p, PSTR("x"), f.pockets[i].x, 2);
+        out::flt(p, PSTR("y"), f.pockets[i].y, 2);
+        p.println();
+    }
 }
 
 // Feeder number argument `i`, loaded into `feeder`. Prints the error.
@@ -100,6 +121,46 @@ void cmdFeeder(Port &port, Args &args)
     if (!readOnly && commands::refuseIfBusy(port))
         return;
 
+    if (args.is(1, PSTR("TYPES")))
+    {
+        float x[MAX_POCKETS];
+        for (uint8_t i = 0; i < feederTypes::count(); i++)
+        {
+            const FeederType &t = feederTypes::at(i);
+            out::rec(p, PSTR("ftype"));
+            out::str(p, PSTR("id"), t.id);
+            out::str(p, PSTR("name"), t.name);
+            out::flt(p, PSTR("pitch"), t.pitch, 2);
+            out::flt(p, PSTR("window"), t.win1 - t.win0, 1);
+            out::num(p, PSTR("fit"), feederTypes::pocketsX(t, x, MAX_POCKETS)); // parts open in the window
+            p.println();
+        }
+        out::ok(p);
+        return;
+    }
+    if (args.is(1, PSTR("DOT")))
+    {
+        // FEEDER DOT <n> HERE | x= y=: the nozzle on the feeder's reference dot -> pockets from its type
+        if (!loadArg(port, args, 2))
+            return;
+        float x, y;
+        if (!pocketArgs(args, 3, x, y))
+        {
+            out::error(p, PSTR("usage: FEEDER DOT <n> HERE | x= y="));
+            return;
+        }
+        feeder.dot[0] = x, feeder.dot[1] = y, feeder.hasDot = true;
+        FeederStore::applyType(feeder);
+        if (!feeders.save(feeder))
+        {
+            out::error(p, PSTR("can't save to the SD card"));
+            return;
+        }
+        printFeeder(p, feeder);
+        printPockets(p, feeder);
+        out::ok(p);
+        return;
+    }
     if (args.is(1, PSTR("ADD")))
     {
         const int16_t num = feeders.add();
@@ -153,6 +214,19 @@ void cmdFeeder(Port &port, Args &args)
                 strncpy(feeder.tag, v, FEEDER_TAG_LEN);
                 feeder.tag[FEEDER_TAG_LEN] = '\0';
             }
+            else if (key(PSTR("type")))
+            {
+                // "" / none = pockets taught by hand (the pockets stay as they are)
+                const bool none = !*v || !strcasecmp(v, "none") || !strcasecmp(v, "manual");
+                if (!none && !feederTypes::find(v))
+                {
+                    out::error2(p, PSTR("unknown feeder type (FEEDER TYPES):"), v);
+                    return;
+                }
+                strncpy(feeder.type, none ? "" : feederTypes::find(v)->id, FEEDER_TYPE_LEN);
+                feeder.type[FEEDER_TYPE_LEN] = '\0';
+                FeederStore::applyType(feeder); // with a dot: pockets now
+            }
             else if (!Args::number(v, n))
             {
                 out::error2(p, PSTR("not a number:"), args[i]);
@@ -162,6 +236,15 @@ void cmdFeeder(Port &port, Args &args)
                 feeder.feederPos = n;
             else if (key(PSTR("advance")))
                 feeder.advance = n, feeder.teeth = 0; // degrees: no teeth count
+            else if (key(PSTR("part_height")))
+            {
+                if (n < 0 || n > 50)
+                {
+                    out::error(p, PSTR("part_height: 0 .. 50 mm"));
+                    return;
+                }
+                feeder.partHeight = n;
+            }
             else if (key(PSTR("teeth")))
             {
                 if (n < 0 || n > 255)
@@ -239,7 +322,7 @@ void cmdFeeder(Port &port, Args &args)
         saveAndAnswer(port);
         return;
     }
-    if (args.is(1, PSTR("ADVANCE")) || args.is(1, PSTR("GOTO")))
+    if (args.is(1, PSTR("ADVANCE")) || args.is(1, PSTR("REVERSE")) || args.is(1, PSTR("GOTO")))
     {
         if (!loadArg(port, args, 2))
             return;
@@ -247,7 +330,9 @@ void cmdFeeder(Port &port, Args &args)
         motion.moveE1To(feeder.feederPos, mval("e1_speed", 30));
 #endif
         if (args.is(1, PSTR("ADVANCE")))
-            motion.rotate(FeederStore::advanceDeg(feeder), mval("e0_speed", 180));
+            motion.rotate(FeederStore::moveDeg(feeder), mval("e0_speed", 180));
+        else if (args.is(1, PSTR("REVERSE"))) // one advance back: tape fed out for testing goes back in
+            motion.rotate(-FeederStore::moveDeg(feeder), mval("e0_speed", 180));
         out::ok(p);
         return;
     }
@@ -256,14 +341,7 @@ void cmdFeeder(Port &port, Args &args)
     if (!loadArg(port, args, 1))
         return;
     printFeeder(p, feeder);
-    for (uint8_t i = 0; i < feeder.pocketCount; i++)
-    {
-        out::rec(p, PSTR("pocket"));
-        out::num(p, PSTR("i"), i + 1);
-        out::flt(p, PSTR("x"), feeder.pockets[i].x, 2);
-        out::flt(p, PSTR("y"), feeder.pockets[i].y, 2);
-        p.println();
-    }
+    printPockets(p, feeder);
     out::ok(p);
 }
 
@@ -341,9 +419,39 @@ void cmdScan(Port &port, Args &args)
         out::ok(port.io);
         return;
     }
+    if (args.is(1, PSTR("CONTINUE")))
+    {
+        PGM_P e = feederScan.cont();
+        if (e)
+            out::error(port.io, e);
+        else
+            out::ok(port.io);
+        return;
+    }
+    // Ask mode answers: which feeder E1 stands at
+    const bool use = args.is(1, PSTR("USE")), isNew = args.is(1, PSTR("NEW")), skip = args.is(1, PSTR("SKIP"));
+    if (use || isNew || skip)
+    {
+        if (use && args.count() < 3)
+        {
+            out::error(port.io, PSTR("usage: SCAN USE <feeder>"));
+            return;
+        }
+        PGM_P e = feederScan.answer(use ? atoi(args[2]) : isNew ? FeederScan::ANSWER_NEW : FeederScan::ANSWER_SKIP);
+        if (e)
+            out::error(port.io, e);
+        else
+            out::ok(port.io);
+        return;
+    }
+    if (args.count() > 1 && !args.is(1, PSTR("ASK")))
+    {
+        out::error(port.io, PSTR("usage: SCAN [ASK] | SCAN USE <n> | NEW | SKIP | CONTINUE | STOP"));
+        return;
+    }
     if (commands::refuseIfBusy(port))
         return;
-    PGM_P err = feederScan.start();
+    PGM_P err = feederScan.start(args.is(1, PSTR("ASK")));
     if (err)
         out::error(port.io, err);
     else

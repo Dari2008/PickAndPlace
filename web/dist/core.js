@@ -47,6 +47,8 @@ function defaultTimeout(line) {
         return 330_000;
     if (w === 'CAL')
         return 120_000;
+    if (w === 'TEST' || w === 'NOZZLE')
+        return 600_000;
     if (['RUN', 'CHECK', 'LS', 'FEEDERS', 'CAT', 'SD', 'SCAN'].includes(w))
         return 30_000;
     if (w === 'WAIT')
@@ -97,9 +99,22 @@ class CoreLink extends node_events_1.EventEmitter {
         this.failAll('closed');
     }
     send(line, timeoutMs = 0) {
+        // A stop can't wait behind the command in flight: its own short connection
+        if (this.cur && /^\s*(HALT|ESTOP)\s*$/i.test(line))
+            return this.sendUrgent(line.trim());
         return new Promise((resolve) => {
             this.queue.push({ line, timeoutMs: timeoutMs || defaultTimeout(line), resolve });
             this.next();
+        });
+    }
+    // The core passes HALT / ESTOP on as soon as the line arrives; its answer comes after the running command
+    sendUrgent(line) {
+        return new Promise((resolve) => {
+            const s = net.createConnection({ host: this.host, port: this.port });
+            s.on('connect', () => s.write(line + '\n', () => resolve({ ok: true, error: '', records: [] })));
+            s.on('data', () => s.end());
+            s.on('error', () => resolve({ ok: false, error: 'core offline', records: [] }));
+            s.setTimeout(60_000, () => s.destroy());
         });
     }
     // Upload a text file line by line with CRC (UPLOAD <path> <bytes>, |line ..., END <crc>)

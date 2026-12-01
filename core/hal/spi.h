@@ -21,6 +21,8 @@ public:
     bool ok() const { return fd_ >= 0; }
     bool write(const uint8_t *data, size_t n);
     bool transfer(const uint8_t *tx, uint8_t *rx, size_t n, uint32_t hz = 0);
+    void setSpeed(uint32_t hz) { hz_ = hz; } // from the next transfer on
+    uint32_t speed() const { return hz_; }
 
 private:
     int fd_ = -1;

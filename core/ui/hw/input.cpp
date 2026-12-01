@@ -72,6 +72,8 @@ void Input::update()
         pending_ = BUTTON_PRESS;
 }
 
+uint32_t Input::heldMs() const { return down_ ? millis() - downAt_ : 0; }
+
 int8_t Input::takeSteps()
 {
     const int s = steps_.exchange(0);

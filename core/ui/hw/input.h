@@ -30,6 +30,9 @@ public:
     int8_t takeSteps();
     ButtonEvent takeButton();
     bool buttonDown() const { return down_; }
+    uint32_t heldMs() const; // how long the button is down, 0 = not
+    // The button is used for something else while held (moving Z): no PRESS / HOLD from this press
+    void useButton() { holdSent_ = true; }
 
     void setSteps(bool on) { stepsOn_ = on; }
     JoyState stick() const { return last_; }

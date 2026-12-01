@@ -24,6 +24,7 @@ export function defaultTimeout(line: string): number {
   const w = line.trim().split(/\s+/)[0].toUpperCase();
   if (w === 'HOME') return 330_000;
   if (w === 'CAL') return 120_000;
+  if (w === 'TEST' || w === 'NOZZLE') return 600_000;
   if (['RUN', 'CHECK', 'LS', 'FEEDERS', 'CAT', 'SD', 'SCAN'].includes(w)) return 30_000;
   if (w === 'WAIT') return 600_000;
   return 10_000;
@@ -72,9 +73,22 @@ export class CoreLink extends EventEmitter {
   }
 
   send(line: string, timeoutMs = 0): Promise<Reply> {
+    // A stop can't wait behind the command in flight: its own short connection
+    if (this.cur && /^\s*(HALT|ESTOP)\s*$/i.test(line)) return this.sendUrgent(line.trim());
     return new Promise((resolve) => {
       this.queue.push({ line, timeoutMs: timeoutMs || defaultTimeout(line), resolve });
       this.next();
+    });
+  }
+
+  // The core passes HALT / ESTOP on as soon as the line arrives; its answer comes after the running command
+  private sendUrgent(line: string): Promise<Reply> {
+    return new Promise((resolve) => {
+      const s = net.createConnection({ host: this.host, port: this.port });
+      s.on('connect', () => s.write(line + '\n', () => resolve({ ok: true, error: '', records: [] })));
+      s.on('data', () => s.end());
+      s.on('error', () => resolve({ ok: false, error: 'core offline', records: [] }));
+      s.setTimeout(60_000, () => s.destroy());
     });
   }
 

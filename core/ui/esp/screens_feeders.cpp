@@ -41,10 +41,12 @@ void FeedersScreen::draw(Gfx &g)
     snprintf(t, sizeof(t), "%u feeder%s", (unsigned)list.size(), list.size() == 1 ? "" : "s");
     g.background();
     g.titleBar("Feeders", true, t);
-    std::vector<Row> rows(2);
+    std::vector<Row> rows(3);
     rows[0].icon = Icon::Nfc, rows[0].iconColor = th::ACCENT, rows[0].label = "Auto detect";
     rows[0].sub = "home E1, find feeders, read their QR codes", rows[0].chev = true;
-    rows[1].icon = Icon::Plus, rows[1].label = "Add feeder", rows[1].chev = true;
+    rows[1].icon = Icon::Feeders, rows[1].iconColor = th::ACCENT, rows[1].label = "Find feeders, ask each";
+    rows[1].sub = "home E1, at every feeder: which one is it?", rows[1].chev = true;
+    rows[2].icon = Icon::Plus, rows[2].label = "Add feeder", rows[2].chev = true;
     for (auto &f : list)
     {
         Row r;
@@ -68,6 +70,9 @@ void FeedersScreen::action(uint16_t id)
         dialog.open("Auto detect", "E1 drives along the rail; the top camera", "reads every QR code. Rail and bed clear?",
                     {{"Cancel", Kind::Normal, nullptr}, {"Start", Kind::Primary, [] { scanScreen.start(); }}}, Icon::Nfc, th::ACCENT, 1);
     else if (i == 1)
+        dialog.open("Find feeders", "E1 homes, then drives to the far end. At", "every feeder you pick which one it is. Rail clear?",
+                    {{"Cancel", Kind::Normal, nullptr}, {"Start", Kind::Primary, [] { scanScreen.start(true); }}}, Icon::Feeders, th::ACCENT, 1);
+    else if (i == 2)
         ui.send("FEEDER ADD", [](const Reply &r) {
             if (!r.ok || r.records.empty())
                 return;
@@ -79,8 +84,8 @@ void FeedersScreen::action(uint16_t id)
     else
     {
         const auto list = machine.feeders();
-        if (i - 2 < (int)list.size())
-            feederScreen.open(list[i - 2].num);
+        if (i - 3 < (int)list.size())
+            feederScreen.open(list[i - 3].num);
     }
 }
 
@@ -112,11 +117,20 @@ void FeederScreen::load()
             {
                 f_ = feederFrom(rec);
                 f_.pockets.clear();
+                typeName_ = f_.type;
             }
             else if (rec.type == "pocket")
                 f_.pockets.push_back({rec.num("x"), rec.num("y")});
         }
         loaded_ = true;
+        if (!f_.type.empty())
+            ui.send("FEEDER TYPES", [this, n](const Reply &t) {
+                if (!t.ok || n != f_.num)
+                    return;
+                for (auto &rec : t.records)
+                    if (rec.type == "ftype" && rec.str("id") == f_.type)
+                        typeName_ = rec.str("name");
+            }, false);
     });
 }
 
@@ -130,22 +144,32 @@ void FeederScreen::draw(Gfx &g)
         return;
     }
     char t[32];
-    std::vector<Row> rows(9);
-    rows[0].label = "Pockets", rows[0].value = std::to_string(f_.pocketCount), rows[0].chev = true;
-    rows[1].label = "Next pocket";
-    rows[1].value = f_.pocketCount ? std::to_string(f_.next) + " of " + std::to_string(f_.pocketCount) : "-";
+    std::vector<Row> rows(13);
+    rows[0].label = "Feeder type", rows[0].value = typeName_.empty() ? "manual" : typeName_, rows[0].chev = true;
+    rows[0].sub = f_.type.empty() ? "pockets taught one by one" : "pockets calculated from the dot";
+    rows[1].label = "Teach dot", rows[1].icon = Icon::Move, rows[1].iconColor = th::ACCENT, rows[1].chev = true;
+    if (f_.hasDot)
+        snprintf(t, sizeof(t), "X %.2f  Y %.2f", f_.dotX, f_.dotY), rows[1].value = t;
+    rows[1].sub = f_.type.empty() ? "set a feeder type first" : "nozzle on the feeder's dot -> pockets";
+    rows[2].label = "Pockets", rows[2].value = std::to_string(f_.pocketCount), rows[2].chev = true;
+    rows[3].label = "Next pocket";
+    rows[3].value = f_.pocketCount ? std::to_string(f_.next) + " of " + std::to_string(f_.pocketCount) : "-";
     snprintf(t, sizeof(t), "%.2f mm", f_.pos);
-    rows[2].label = "Feeder pos (E1)", rows[2].value = t, rows[2].chev = true;
+    rows[4].label = "Feeder pos (E1)", rows[4].value = t, rows[4].chev = true;
     if (f_.teeth)
-        snprintf(t, sizeof(t), "%d teeth (%.1f°)", f_.teeth, f_.advance);
+        snprintf(t, sizeof(t), "%d holes (%.0f mm)", f_.teeth, f_.teeth * 4.0);
     else
         snprintf(t, sizeof(t), "%.1f°", f_.advance);
-    rows[3].label = "Advance", rows[3].value = t, rows[3].sub = "teeth of the feed wheel per advance";
-    rows[4].label = "Part ID", rows[4].value = f_.part.empty() ? "-" : f_.part, rows[4].sub = "from the QR code · tap to read it now";
-    rows[5].label = "Go to feeder", rows[5].sub = "E1 drives to the feeder";
-    rows[6].label = "Test advance", rows[6].icon = Icon::Play, rows[6].iconColor = th::ACCENT;
-    rows[7].label = "Live top camera", rows[7].icon = Icon::Sensor, rows[7].sub = "QR code and pockets in the picture", rows[7].chev = true;
-    rows[8].label = "Delete feeder", rows[8].icon = Icon::Trash, rows[8].iconColor = th::BAD, rows[8].labelColor = th::BAD;
+    rows[5].label = "Advance", rows[5].value = t, rows[5].sub = "sprocket holes the tape moves per advance";
+    rows[6].label = "Part ID", rows[6].value = f_.part.empty() ? "-" : f_.part, rows[6].sub = "from the QR code · tap to read it now";
+    rows[7].label = "Go to feeder", rows[7].sub = "E1 drives to the feeder";
+    rows[8].label = "Test advance", rows[8].icon = Icon::Play, rows[8].iconColor = th::ACCENT;
+    rows[9].label = "Reverse feed", rows[9].icon = Icon::Play, rows[9].iconColor = th::WARN;
+    rows[9].sub = "one advance back: the tape goes back in";
+    rows[10].label = "Live top camera", rows[10].icon = Icon::Sensor, rows[10].sub = "QR code and pockets in the picture", rows[10].chev = true;
+    snprintf(t, sizeof(t), "%.2f mm", f_.partHeight);
+    rows[11].label = "Part height", rows[11].value = t, rows[11].sub = "a job places it this much higher (not the test)";
+    rows[12].label = "Delete feeder", rows[12].icon = Icon::Trash, rows[12].iconColor = th::BAD, rows[12].labelColor = th::BAD;
     list_.draw(g, FD_ROWS, rows, 25, 35);
 }
 
@@ -155,9 +179,47 @@ void FeederScreen::action(uint16_t id)
     switch (id - FD_ROWS)
     {
     case 0:
-        ui.push(&pocketsScreen);
+        // feeder type: from the list the controller knows
+        ui.send("FEEDER TYPES", [n](const Reply &r) {
+            if (!r.ok)
+                return;
+            std::vector<DialogButton> b;
+            b.push_back({"Manual", Kind::Normal, [n] { feederCmd("FEEDER SET " + n + " type=none", "Type: manual"); }});
+            for (auto &rec : r.records)
+                if (rec.type == "ftype" && b.size() < 3)
+                {
+                    const std::string id = rec.str("id"), name = rec.str("name");
+                    b.push_back({name, Kind::Primary, [n, id] { feederCmd("FEEDER SET " + n + " type=" + id, "Type set"); }});
+                }
+            dialog.open("Feeder type", "Which feeder design is this? With the dot", "taught, its pockets are calculated.", b,
+                        Icon::Feeders, th::ACCENT, (int)b.size() - 1);
+        });
         break;
     case 1:
+        if (f_.type.empty())
+        {
+            ui.toast("Set the feeder type first", th::WARN);
+            break;
+        }
+        teachScreen.openXY("Nozzle on the dot · " + num2(f_.num), [n](float x, float y) {
+            char c[64];
+            snprintf(c, sizeof(c), "FEEDER DOT %s x=%.2f y=%.2f", n.c_str(), x, y);
+            ui.send(c, [](const Reply &r) {
+                if (!r.ok)
+                    return;
+                int pockets = 0;
+                for (auto &rec : r.records)
+                    pockets += rec.type == "pocket";
+                feederScreen.load();
+                machine.refreshFeeders();
+                ui.toast(std::to_string(pockets) + " pockets calculated");
+            });
+        });
+        break;
+    case 2:
+        ui.push(&pocketsScreen);
+        break;
+    case 3:
     {
         if (!f_.pocketCount)
         {
@@ -175,21 +237,20 @@ void FeederScreen::action(uint16_t id)
         numberEditor.open(s, [n](float v) { feederCmd("FEEDER SET " + n + " next=" + std::to_string((int)v)); });
         break;
     }
-    case 2:
+    case 4:
         teachScreen.openE1("Feeder pos · " + num2(f_.num), [n](float e1) {
             char c[48];
             snprintf(c, sizeof(c), "FEEDER SET %s pos=%.2f", n.c_str(), e1);
             feederCmd(c);
         });
         break;
-    case 3:
+    case 5:
     {
-        const int wheel = atoi(machine.setting("feeder_wheel_teeth", "20").c_str());
         NumberEditor::Spec s;
         s.title = "Advance · feeder " + num2(f_.num);
-        s.what = "teeth per advance (wheel: " + std::to_string(wheel > 0 ? wheel : 20) + " teeth)";
+        s.what = "sprocket holes per advance (4 mm each)";
         s.value = f_.teeth ? f_.teeth : 1;
-        s.unit = "teeth";
+        s.unit = "holes";
         s.min = 1;
         s.max = 100;
         s.decimals = 0;
@@ -197,7 +258,7 @@ void FeederScreen::action(uint16_t id)
         numberEditor.open(s, [n](float v) { feederCmd("FEEDER SET " + n + " teeth=" + std::to_string((int)v)); });
         break;
     }
-    case 4:
+    case 6:
         ui.toast("Reading the QR code ...", th::ACCENT);
         ui.send("FEEDER QR " + n, [](const Reply &r) {
             if (r.ok)
@@ -205,19 +266,43 @@ void FeederScreen::action(uint16_t id)
             machine.refreshFeeders();
         });
         break;
-    case 5:
+    case 7:
         ui.send("FEEDER GOTO " + n);
         break;
-    case 6:
+    case 8:
         ui.send("FEEDER ADVANCE " + n, [](const Reply &r) {
             if (r.ok)
                 ui.toast("Advancing");
         });
         break;
-    case 7:
+    case 9:
+        ui.send("FEEDER REVERSE " + n, [](const Reply &r) {
+            if (r.ok)
+                ui.toast("Reversing");
+        });
+        break;
+    case 10:
         camerasScreen.open(1);
         break;
-    case 8:
+    case 11:
+    {
+        NumberEditor::Spec s;
+        s.title = "Part height · feeder " + num2(f_.num);
+        s.what = "height of the part: a job sets it down this much higher";
+        s.unit = "mm";
+        s.value = f_.partHeight;
+        s.min = 0;
+        s.max = 50;
+        s.decimals = 2;
+        s.steps = {0.01f, 0.1f, 1};
+        numberEditor.open(s, [n](float v) {
+            char c[48];
+            snprintf(c, sizeof(c), "FEEDER SET %s part_height=%.2f", n.c_str(), (double)v);
+            feederCmd(c);
+        });
+        break;
+    }
+    case 12:
         dialog.open("Delete feeder " + num2(f_.num) + "?", "/feeders/feeder" + num2(f_.num) + ".txt is removed", "from the SD card.",
                     {{"No", Kind::Normal, nullptr},
                      {"Delete", Kind::Danger, [n] {
@@ -380,17 +465,60 @@ enum
 {
     S_STOP = 1,
     S_OK,
-    S_ROWS = 10
+    S_CONTINUE,
+    S_ROWS = 10,
+    S_ASK = 200 // asking: feeders, then "New feeder", "Skip"
 };
 
-void ScanScreen::start()
+void ScanScreen::start(bool ask)
 {
     started_ = true;
+    ask_ = ask;
+    answeredPos_ = -1;
+    seenFound_ = 0;
     startedAt_ = millis();
     machine.resetScan();
     list_.reset();
+    askList_.reset();
     ui.push(this);
-    ui.send("SCAN");
+    ui.send(ask ? "SCAN ASK" : "SCAN");
+}
+
+// E1 stands at a feeder: which one is it?
+void ScanScreen::drawAsk(Gfx &g, const ScanInfo &sc)
+{
+    char t[64];
+    snprintf(t, sizeof(t), "E1 %.2f mm", sc.askPos);
+    g.titleBar("Which feeder is this?", false, t);
+    if (answeredPos_ >= 0 && fabsf(answeredPos_ - sc.askPos) < 0.01f)
+    {
+        g.text("Saving ...", 160, 110, Font::Big, th::TEXT, Align::Center);
+        return;
+    }
+    std::vector<Row> rows;
+    for (auto &f : machine.feeders())
+    {
+        Row r;
+        r.label = num2(f.num) + "  " + f.name;
+        snprintf(t, sizeof(t), "taught at %.2f mm%s%s", f.pos, f.part.empty() ? "" : " · ", f.part.c_str());
+        r.sub = t;
+        bool found = false;
+        for (auto &x : sc.found)
+            found |= x.num == f.num;
+        if (f.num == sc.near)
+            r.pill = "NEAREST", r.bold = true;
+        else if (found)
+            r.pill = "DONE", r.pillColor = th::DIM, r.pillBg = th::PANEL2;
+        rows.push_back(r);
+    }
+    Row n;
+    n.icon = Icon::Plus, n.iconColor = th::ACCENT, n.label = "New feeder", n.sub = "create one at this position";
+    rows.push_back(n);
+    Row s;
+    s.icon = Icon::Skip, s.label = "Skip", s.sub = "not a feeder / leave it as it is";
+    rows.push_back(s);
+    askList_.draw(g, S_ASK, rows, 25, 34, 192);
+    g.button(S_STOP, "Stop", 96, 198, 128, 34, Kind::Danger, Icon::Stop);
 }
 
 bool ScanScreen::back()
@@ -402,12 +530,35 @@ bool ScanScreen::back()
 void ScanScreen::draw(Gfx &g)
 {
     const ScanInfo sc = machine.scan();
+    if (sc.found.size() != seenFound_)
+    {
+        if (sc.found.size() > seenFound_ && sc.found.back().isNew)
+            machine.refreshFeeders(); // the next question lists it
+        seenFound_ = sc.found.size();
+    }
     const bool starting = !sc.active && sc.state.empty() && millis() - startedAt_ < 3000;
     const bool running = sc.active || starting;
     char t[48];
     snprintf(t, sizeof(t), "%u found", (unsigned)sc.found.size());
     g.background();
 
+    if (running && sc.state == "asking")
+    {
+        drawAsk(g, sc);
+        return;
+    }
+    if (running && sc.state == "all_found")
+    {
+        g.titleBar("Find feeders", false, t);
+        g.disc(160, 70, 28, th::ACCENT_BG);
+        g.icon(Icon::Check, 155, 63, th::OK);
+        g.text("Every feeder has a position", 160, 116, Font::Big, th::TEXT, Align::Center);
+        g.text("Go on to the end of the rail (new feeders),", 160, 140, Font::Small, th::DIM, Align::Center);
+        g.text("or stop here?", 160, 156, Font::Small, th::DIM, Align::Center);
+        g.button(S_STOP, "Stop", 24, 186, 128, 36, Kind::Danger, Icon::Stop);
+        g.button(S_CONTINUE, "Continue", 168, 186, 128, 36, Kind::Primary, Icon::Play);
+        return;
+    }
     if (running && sc.state == "reading")
     {
         g.titleBar("Auto detect", false, t);
@@ -426,6 +577,8 @@ void ScanScreen::draw(Gfx &g)
         const bool homing = sc.state == "homing" || starting;
         const int w = g.pill(homing ? "HOMING E1" : "SEARCHING", 18, 42, th::ACCENT, th::ACCENT_BG);
         g.text(homing ? "E1 looks for its home switch" : "E1 drives slowly along the rail", 18 + w + 8, 50, Font::Small, th::DIM);
+        if (!homing)
+            askList_.reset(); // next question starts at the top
         snprintf(t, sizeof(t), "E1  %.1f mm", sc.e1);
         g.text(t, 18, 76, Font::Huge, th::TEXT);
         g.progress(18, 100, 284, 6, sc.e1 / 500.0f);
@@ -438,7 +591,7 @@ void ScanScreen::draw(Gfx &g)
             r.icon = Icon::Check;
             r.iconColor = th::OK;
             r.label = num2(f.num) + "  " + f.name;
-            snprintf(t, sizeof(t), "%.2f mm · %s", f.pos, f.tag ? "QR read" : "no QR read");
+            snprintf(t, sizeof(t), "%.2f mm · %s", f.pos, ask_ ? (f.isNew ? "new feeder" : "position saved") : f.tag ? "QR read" : "no QR read");
             r.sub = t;
             rows.push_back(r);
         }
@@ -457,7 +610,7 @@ void ScanScreen::draw(Gfx &g)
         r.label = num2(f.num) + "  " + f.name;
         snprintf(t, sizeof(t), "%.2f mm", f.pos);
         r.sub = t;
-        if (!f.tag)
+        if (!f.tag && !ask_)
             r.pill = "NO QR", r.pillColor = th::WARN, r.pillBg = th::WARN_BG;
         else if (f.isNew)
             r.pill = "NEW";
@@ -495,6 +648,30 @@ void ScanScreen::action(uint16_t id)
 {
     if (id == S_STOP)
         ui.send("SCAN STOP");
+    else if (id == S_CONTINUE)
+        ui.send("SCAN CONTINUE");
     else if (id == S_OK)
         ui.pop();
+    else if (id >= S_ASK)
+    {
+        const ScanInfo sc = machine.scan();
+        if (sc.state != "asking" || (answeredPos_ >= 0 && fabsf(answeredPos_ - sc.askPos) < 0.01f))
+            return;
+        const auto list = machine.feeders();
+        const int i = id - S_ASK;
+        std::string cmd;
+        if (i < (int)list.size())
+            cmd = "SCAN USE " + std::to_string(list[i].num);
+        else if (i == (int)list.size())
+            cmd = "SCAN NEW";
+        else if (i == (int)list.size() + 1)
+            cmd = "SCAN SKIP";
+        else
+            return;
+        answeredPos_ = sc.askPos;
+        ui.send(cmd, [this](const Reply &r) {
+            if (!r.ok)
+                answeredPos_ = -1; // ask again
+        });
+    }
 }

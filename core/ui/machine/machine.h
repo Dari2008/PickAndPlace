@@ -30,11 +30,11 @@ struct MachineStatus
 
 struct JobStatus
 {
-    std::string state = "idle"; // idle running paused message done stopped failed
+    std::string state = "idle"; // idle running paused message locate done stopped failed
     std::string file, name, part, feeder, phase, next, message, error;
     int done = 0, total = 0, skipped = 0, percent = 0;
     long elapsed = 0, remaining = -1; // s
-    bool active() const { return state == "running" || state == "paused" || state == "message"; }
+    bool active() const { return state == "running" || state == "paused" || state == "message" || state == "locate"; }
 };
 
 struct Pocket
@@ -46,8 +46,12 @@ struct FeederInfo
 {
     int num = 0;
     std::string name, part, tag;
+    std::string type;           // feeder design id ("" = pockets taught by hand)
+    bool hasDot = false;        // nozzle taught on the reference dot
+    float dotX = 0, dotY = 0;
     float pos = 0, advance = 0; // advance: degrees actually turned
     int teeth = 0;              // teeth per advance (0 = degrees only)
+    float partHeight = 0;       // mm (feeder file part_height)
     int next = 1, pocketCount = 0;
     std::vector<Pocket> pockets; // filled by loadFeeder()
 };
@@ -87,9 +91,11 @@ struct ScanInfo
 {
     std::vector<ScanFound> found;
     bool active = false;
-    std::string state; // homing searching reading done failed
+    std::string state; // homing searching reading asking done failed
     int count = 0;
     float e1 = 0;
+    float askPos = 0; // asking: where the feeder switch closed
+    int near = 0;     // asking: feeder taught nearest to it, or 0
     std::string last, error;
 };
 

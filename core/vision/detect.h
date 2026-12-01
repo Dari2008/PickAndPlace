@@ -75,5 +75,20 @@ bool detectGrid(const Gray &g, std::vector<GridPt> &pts, std::string &err);
 // rmsLinear / rmsLens: fit error without / with the lens model, px.
 bool fitGrid(const std::vector<GridPt> &pts, float sizeMm, float w, float h, float k[2], float A[4], float &rmsLinear,
              float &rmsLens);
+// ---- board corners (board_detect.cpp) -------------------------------------------------------------
+// kind: which corner of the board, in machine directions through m (px -> mm): 0 lower left (-X -Y),
+// 1 lower right, 2 upper right, 3 upper left. Only corners inside the picture, up to ~20 degrees turned.
+struct BoardCornerPx
+{
+    int kind;
+    float x, y; // px
+};
+// yuyv: the colour frame (same size as g), tries boardPictures() first; nullptr = grey only
+bool detectBoardCorners(const Gray &g, const float m[4], std::vector<BoardCornerPx> &out, std::string &err,
+                        const std::vector<uint8_t> *yuyv = nullptr);
+// "Board-ness" pictures from a colour frame (board bright, worktop dark): colour distance from the worktop,
+// then darkness against the worktop brightness there; empty without colour
+std::vector<Gray> boardPictures(const Gray &luma, const std::vector<uint8_t> &yuyv);
+const char *boardCornerName(int kind); // "LL" "LR" "UR" "UL"
 // Rotation or mirror nearest to M (2 x 2, row major)
 void nearestOrthogonal(const float M[4], float Q[4]);

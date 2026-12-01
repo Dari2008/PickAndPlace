@@ -23,6 +23,7 @@
 #include <SdFat.h>
 #define PAP_MAX_FIDUCIALS 3
 #include "pap_text.h"
+#include "../board_locate.h"
 #include "../protocol/ports.h"
 #include "../settings/feeder_store.h"
 
@@ -38,6 +39,7 @@ enum RunState : uint8_t
     RUN_RUNNING,
     RUN_PAUSED,
     RUN_MESSAGE, // PAUSE "message": waits for CONTINUE
+    RUN_LOCATE,  // LOCATE_BOARD: waits for the board corners (BOARD SHOT / DONE)
     RUN_DONE,
     RUN_STOPPED,
     RUN_FAILED
@@ -59,7 +61,9 @@ public:
     void skip();
     void stop();
 
-    bool active() const { return state_ >= RUN_STARTING && state_ <= RUN_MESSAGE; }
+    bool active() const { return state_ >= RUN_STARTING && state_ <= RUN_LOCATE; }
+    // LOCATE_BOARD waiting: the board was found (BOARD DONE), the job goes on with it
+    void boardFound(const BoardFit &f);
     RunState state() const { return state_; }
     PGM_P stateName() const;
     const char *file() const { return path_; }
@@ -114,7 +118,7 @@ private:
     bool moveMachine(float x, float y, float z, float feed);
     bool travelTo(float x, float y, float z);
     bool liftToSafe();
-    float zForHeight(float h) const;            // seesaw Z: active head h mm above the bed
+    float zForHeight(float h, bool pick = false) const; // seesaw Z: active head h mm above the bed, not past its *_min_z
     float heightAt(float z, uint8_t head) const; // that head's height above the bed at Z
     void boardToMachine(float bx, float by, float bz, float *m) const;
     void machineToBoard(float *b) const;
@@ -127,10 +131,12 @@ private:
     bool fail(PGM_P text, uint16_t line);
     // ---- vision (Pi) ----------------------------------------------------------
     bool lookTop(float mx, float my);  // top camera above machine point (mx, my), settled, light on
+    bool locateBoard();                // LOCATE_BOARD: waits for the board corners, then corrects like fiducials
     bool measureFiducials();           // job start: board offset / rotation (/ scale) from [board] fiducial = x, y
     bool skipPart(const char *why);    // bad pick: the part is dropped / rejected, the job goes on
     void visionEvent(const char *what, const char *detail);
     void setPhase(PGM_P phase);
+    void setLine(uint16_t line); // JOB line=: !job when it changes, at most every 200 ms
     void emit();
     uint32_t elapsedMs() const;
 
@@ -139,6 +145,7 @@ private:
     Print *out_ = nullptr;
     uint8_t problems_ = 0;
     bool hasJob_, hasBoard_, hasFeeders_, hasOrigin_;
+    bool absolute_ = false; // [board] coords = absolute: positions are machine X / Y, no origin
     char name_[24];
     float jobSpeed_;   // 0 = not given
     float jobAmount_;
@@ -162,12 +169,16 @@ private:
     float fidA_[4] = {1, 0, 0, 1};      // measured = A * (nominal - C) + C + T
     float fidC_[2] = {0, 0}, fidT_[2] = {0, 0};
     float fidRot_ = 0;                  // deg, added to every part rotation
+    volatile bool boardFound_ = false;   // LOCATE_BOARD: BOARD DONE came
+    BoardFit board_;
     uint16_t dots_; // paste dots (from "paste =") in the checked file
 
     // ---- running state ------------------------------------------------------
     volatile RunState state_ = RUN_IDLE;
     File f_;
     uint16_t lineNo_;
+    uint16_t curLine_ = 0;       // file line being run now (JOB line=), 0 = none
+    uint32_t lineEmitMs_ = 0;    // last !job sent for a line change (rate limit)
     Part part_;
     char nextRef_[8];
     int16_t partIndex_;
@@ -177,6 +188,8 @@ private:
     float speed_;
     float offset_[3];
     bool holding_;
+    bool atCam_ = false; // at the camera Z over the bottom camera: back to the way in before going up
+    float partH_ = 0; // part height of the feeder it was picked from (feeder file part_height)
     bool pasteRetracted_ = false; // pulled back after the last dot (kept between jobs: it is physical)
     bool pauseReq_, contReq_;
     uint8_t abort_; // ABORT_*

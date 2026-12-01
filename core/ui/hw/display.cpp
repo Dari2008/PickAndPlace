@@ -22,7 +22,8 @@ void Display::begin(bool simulate)
         return;
     const std::string chip = GpioLine::chip();
     const int mhz = prefs.getInt("tft_spi_mhz", TFT_SPI_HZ / 1000000);
-    if (!spi_.open(TFT_SPI_DEV, (uint32_t)(mhz >= 1 && mhz <= 80 ? mhz : TFT_SPI_HZ / 1000000) * 1000000u, 0))
+    mhz_ = mhz >= 1 && mhz <= 80 ? mhz : TFT_SPI_HZ / 1000000;
+    if (!spi_.open(TFT_SPI_DEV, (uint32_t)mhz_ * 1000000u, 0))
     {
         fprintf(stderr, "display: %s not available (dtparam=spi=on?), running without the panel\n", TFT_SPI_DEV);
         return;
@@ -138,9 +139,25 @@ void Display::push(LGFX_Sprite &frame, int x, int y, int w, int h)
         memcpy(&fb_[((size_t)(y + r) * SCREEN_W + x) * 3], &tx_[(size_t)r * w * 3], (size_t)w * 3);
     if (!spi_.ok())
         return;
+    const uint32_t t0 = lgfx::v1::millis();
     window(x, y, x + w - 1, y + h - 1);
     dc_.set(true);
     spi_.write(tx_.data(), tx_.size()); // the panel uses the top 6 bits of each byte
+    if (w * h >= SCREEN_W * SCREEN_H / 2)
+        frameMs_ = lgfx::v1::millis() - t0;
+}
+
+void Display::setSpiMhz(int mhz, bool save)
+{
+    if (mhz < 1 || mhz > 80)
+        return;
+    {
+        std::lock_guard<std::mutex> l(fbm_);
+        mhz_ = mhz;
+        spi_.setSpeed((uint32_t)mhz * 1000000u);
+    }
+    if (save)
+        prefs.setInt("tft_spi_mhz", mhz);
 }
 
 std::string Display::jpeg(int quality, int &w, int &h)

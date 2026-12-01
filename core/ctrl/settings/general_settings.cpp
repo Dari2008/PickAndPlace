@@ -1,3 +1,5 @@
+#include <cstring>
+#include <cstdlib>
 #include "general_settings.h"
 #include "storage.h"
 #include "../mosfets.h"
@@ -39,9 +41,15 @@ static const Row ROWS[] = {
     // job
     {"beep", T_BOOL, 0, 1, 1, OFS(beep), nullptr},
     {"travel_speed", T_FLOAT, 0.1f, 100000, 100, OFS(travelSpeed), nullptr},
-    {"head1_reach", T_FLOAT, 0, 200, 10, OFS(headReach[0]), nullptr},
-    {"head2_reach", T_FLOAT, 0, 200, 10, OFS(headReach[1]), nullptr},
-    {"pick_height", T_FLOAT, -50, 400, 2, OFS(pickHeight), nullptr},
+    // absolute seesaw Z (since 28 Nov 2026; the old head1_reach / head2_reach are taken over once on load)
+    {"worktop_z_paste", T_FLOAT, 0, 200, 10, OFS(worktopZ[0]), nullptr},
+    {"worktop_z_nozzle", T_FLOAT, -200, 0, -10, OFS(worktopZ[1]), nullptr},
+    // absolute seesaw Z (since 28 Nov 2026; the old pick_height / test_place_height were heights and are ignored)
+    {"pick_z", T_FLOAT, -50, 50, 0, OFS(pickZ), nullptr},
+    // absolute seesaw Z (since 28 Nov 2026; the old *_min_height were heights above the bed and are ignored)
+    {"place_min_z", T_FLOAT, -50, 50, -50, OFS(minZ[0]), nullptr},
+    {"pick_min_z", T_FLOAT, -50, 50, -50, OFS(minZ[1]), nullptr},
+    {"paste_min_z", T_FLOAT, -50, 50, -50, OFS(minZ[2]), nullptr},
     {"pick_ms", T_U16, 0, 60000, 150, OFS(pickMs), nullptr},
     {"place_ms", T_U16, 0, 60000, 100, OFS(placeMs), nullptr},
     {"paste_output", T_PASTE, 0, 1, PASTE_MOTOR, OFS(pasteOutput), nullptr},
@@ -50,6 +58,9 @@ static const Row ROWS[] = {
     {"head1_offset_y", T_FLOAT, -200, 200, 0, OFS(head1Offset[1]), nullptr},
     {"reject_x", T_FLOAT, -1, 1000, -1, OFS(rejectX), nullptr},
     {"reject_y", T_FLOAT, -1, 1000, -1, OFS(rejectY), nullptr},
+    {"test_place_x", T_FLOAT, -1, 1000, -1, OFS(testPlace[0]), nullptr},
+    {"test_place_y", T_FLOAT, -1, 1000, -1, OFS(testPlace[1]), nullptr},
+    {"test_place_z", T_FLOAT, -50, 50, 0, OFS(testPlaceZ), nullptr},
     // joystick: ADS1115 counts at 4.096 V full scale, 3.3 V supply -> 0 .. ~26400
     {"joy_x_min", T_FLOAT, 0, 32767, 0, OFS(joyMin[0]), nullptr},
     {"joy_x_center", T_FLOAT, 0, 32767, 13200, OFS(joyCenter[0]), nullptr},
@@ -69,6 +80,7 @@ static const Row ROWS[] = {
     {"vac_baseline", T_FLOAT, 300, 1200, 1013.25f, OFS(vacBaseline), nullptr},
     {"vac_pick_min", T_FLOAT, 1, 900, 150, OFS(vacPickMin), nullptr},
     {"vac_check", T_BOOL, 0, 1, 1, OFS(vacCheck), nullptr},
+    {"valve_used", T_BOOL, 0, 1, 1, OFS(valveUsed), nullptr},
     {"vac_retries", T_U8, 0, 5, 1, OFS(vacRetries), nullptr},
     {"vac_wait_ms", T_U16, 0, 5000, 150, OFS(vacWaitMs), nullptr},
     // cameras (0 = bottom, 1 = top)
@@ -76,6 +88,7 @@ static const Row ROWS[] = {
     {"cam_bottom_w", T_U16, 160, 4096, 1280, OFS(cam[0].w), nullptr},
     {"cam_bottom_h", T_U16, 120, 4096, 720, OFS(cam[0].h), nullptr},
     {"cam_bottom_exposure", T_FLOAT, -1, 10000, -1, OFS(cam[0].exposure), nullptr},
+    {"cam_bottom_wb", T_FLOAT, -1, 6500, 4600, OFS(cam[0].wb), nullptr},
     {"cam_bottom_thresh", T_FLOAT, -1, 255, -1, OFS(cam[0].thresh), nullptr},
     {"cam_bottom_m00", T_FLOAT, -10, 10, 0.02f, OFS(cam[0].m[0]), nullptr},
     {"cam_bottom_m01", T_FLOAT, -10, 10, 0, OFS(cam[0].m[1]), nullptr},
@@ -83,10 +96,14 @@ static const Row ROWS[] = {
     {"cam_bottom_m11", T_FLOAT, -10, 10, 0.02f, OFS(cam[0].m[3]), nullptr},
     {"cam_bottom_k1", T_FLOAT, -2, 2, 0, OFS(cam[0].k[0]), nullptr},
     {"cam_bottom_k2", T_FLOAT, -2, 2, 0, OFS(cam[0].k[1]), nullptr},
+    {"cam_bottom_turn", T_U16, 0, 270, 0, OFS(cam[0].turn), nullptr},
+    {"cam_bottom_flip_x", T_BOOL, 0, 1, 0, OFS(cam[0].flipX), nullptr},
+    {"cam_bottom_flip_y", T_BOOL, 0, 1, 0, OFS(cam[0].flipY), nullptr},
     {"cam_top_dev", T_TEXT, 0, 0, 0, OFS(cam[1].dev), "/dev/video2"},
     {"cam_top_w", T_U16, 160, 4096, 1280, OFS(cam[1].w), nullptr},
     {"cam_top_h", T_U16, 120, 4096, 720, OFS(cam[1].h), nullptr},
     {"cam_top_exposure", T_FLOAT, -1, 10000, -1, OFS(cam[1].exposure), nullptr},
+    {"cam_top_wb", T_FLOAT, -1, 6500, 4600, OFS(cam[1].wb), nullptr},
     {"cam_top_thresh", T_FLOAT, -1, 255, -1, OFS(cam[1].thresh), nullptr},
     {"cam_top_m00", T_FLOAT, -10, 10, 0.02f, OFS(cam[1].m[0]), nullptr},
     {"cam_top_m01", T_FLOAT, -10, 10, 0, OFS(cam[1].m[1]), nullptr},
@@ -94,11 +111,16 @@ static const Row ROWS[] = {
     {"cam_top_m11", T_FLOAT, -10, 10, 0.02f, OFS(cam[1].m[3]), nullptr},
     {"cam_top_k1", T_FLOAT, -2, 2, 0, OFS(cam[1].k[0]), nullptr},
     {"cam_top_k2", T_FLOAT, -2, 2, 0, OFS(cam[1].k[1]), nullptr},
+    {"cam_top_turn", T_U16, 0, 270, 0, OFS(cam[1].turn), nullptr},
+    {"cam_top_flip_x", T_BOOL, 0, 1, 0, OFS(cam[1].flipX), nullptr},
+    {"cam_top_flip_y", T_BOOL, 0, 1, 0, OFS(cam[1].flipY), nullptr},
     {"cam_bottom_cx", T_FLOAT, -1, 8192, -1, OFS(camBottomCenter[0]), nullptr},
     {"cam_bottom_cy", T_FLOAT, -1, 8192, -1, OFS(camBottomCenter[1]), nullptr},
     {"cam_bottom_x", T_FLOAT, -1000, 2000, 0, OFS(camBottomPos[0]), nullptr},
     {"cam_bottom_y", T_FLOAT, -1000, 2000, 0, OFS(camBottomPos[1]), nullptr},
     {"cam_bottom_z", T_FLOAT, -200, 200, 0, OFS(camBottomPos[2]), nullptr},
+    {"cam_bottom_entry_x", T_FLOAT, -1, 2000, -1, OFS(camBottomEntry[0]), nullptr},
+    {"cam_bottom_entry_y", T_FLOAT, -1, 2000, -1, OFS(camBottomEntry[1]), nullptr},
     {"cam_top_off_x", T_FLOAT, -500, 500, 0, OFS(camTopOffset[0]), nullptr},
     {"cam_top_off_y", T_FLOAT, -500, 500, 0, OFS(camTopOffset[1]), nullptr},
     {"cam_bottom_invert", T_BOOL, 0, 1, 0, OFS(camBottomInvert), nullptr},
@@ -128,23 +150,41 @@ static const Row ROWS[] = {
     {"vhome_max", T_FLOAT, 0.1f, 20, 3, OFS(vhomeMax), nullptr},
     {"backlight", T_U8, 5, 100, 100, OFS(backlight), nullptr},
     {"feeder_wheel_teeth", T_U8, 1, 200, 20, OFS(feederWheelTeeth), nullptr},
+    {"feeder_extra_deg", T_FLOAT, -20, 20, 1, OFS(feederExtraDeg), nullptr},
     {"feeder_qr", T_BOOL, 0, 1, 1, OFS(feederQr), nullptr},
+    {"feeder_scan_fast", T_FLOAT, 1, 100, 15, OFS(feederScanFast), nullptr},
+    {"feeder_scan_back", T_FLOAT, 1, 30, 5, OFS(feederScanBack), nullptr},
+    {"feeder_scan_slow", T_FLOAT, 0.2f, 20, 2, OFS(feederScanSlow), nullptr},
     {"feeder_qr_x0", T_FLOAT, -1000, 2000, 0, OFS(feederQr0[0]), nullptr},
     {"feeder_qr_y0", T_FLOAT, -1000, 2000, 0, OFS(feederQr0[1]), nullptr},
+    {"feeder_turn", T_FLOAT, -360, 360, 0, OFS(feederTurn), nullptr},
+    {"feeder_mirror", T_BOOL, 0, 1, 1, OFS(feederMirror), nullptr},
     {"feeder_qr_dx", T_FLOAT, -10, 10, 1, OFS(feederQrDir[0]), nullptr},
     {"feeder_qr_dy", T_FLOAT, -10, 10, 0, OFS(feederQrDir[1]), nullptr},
     // nozzle changer
     {"nozzle_count", T_U8, 0, 8, 5, OFS(nozzleCount), nullptr},
-    {"nozzle_first_x", T_FLOAT, -1000, 2000, 0, OFS(nozzleFirst[0]), nullptr},
-    {"nozzle_first_y", T_FLOAT, -1000, 2000, 0, OFS(nozzleFirst[1]), nullptr},
-    {"nozzle_last_x", T_FLOAT, -1000, 2000, 0, OFS(nozzleLast[0]), nullptr},
-    {"nozzle_last_y", T_FLOAT, -1000, 2000, 0, OFS(nozzleLast[1]), nullptr},
+    {"nozzle_y", T_FLOAT, -1000, 2000, 0, OFS(nozzleY), nullptr},
+    {"nozzle_x_1", T_FLOAT, -1000, 2000, 0, OFS(nozzleX[0]), nullptr},
+    {"nozzle_x_2", T_FLOAT, -1000, 2000, 0, OFS(nozzleX[1]), nullptr},
+    {"nozzle_x_3", T_FLOAT, -1000, 2000, 0, OFS(nozzleX[2]), nullptr},
+    {"nozzle_x_4", T_FLOAT, -1000, 2000, 0, OFS(nozzleX[3]), nullptr},
+    {"nozzle_x_5", T_FLOAT, -1000, 2000, 0, OFS(nozzleX[4]), nullptr},
+    {"nozzle_x_6", T_FLOAT, -1000, 2000, 0, OFS(nozzleX[5]), nullptr},
+    {"nozzle_x_7", T_FLOAT, -1000, 2000, 0, OFS(nozzleX[6]), nullptr},
+    {"nozzle_x_8", T_FLOAT, -1000, 2000, 0, OFS(nozzleX[7]), nullptr},
     {"nozzle_z_pick", T_FLOAT, -50, 50, -8, OFS(nozzleZPick), nullptr},
     {"nozzle_z_drop", T_FLOAT, -50, 50, -8, OFS(nozzleZDrop), nullptr},
+    {"nozzle_z_off", T_FLOAT, -50, 50, 0, OFS(nozzleZOff), nullptr},
     {"nozzle_z_safe", T_FLOAT, -50, 50, 0, OFS(nozzleSafeZ), nullptr},
-    {"nozzle_slide_x", T_FLOAT, -50, 50, 0, OFS(nozzleSlide[0]), nullptr},
-    {"nozzle_slide_y", T_FLOAT, -50, 50, 0, OFS(nozzleSlide[1]), nullptr},
-    {"nozzle_speed", T_FLOAT, 0.5f, 100, 5, OFS(nozzleSpeed), nullptr},
+    {"nozzle_slide_x", T_FLOAT, -100, 100, 0, OFS(nozzleSlide[0]), nullptr},
+    {"nozzle_slide_y", T_FLOAT, -100, 100, 0, OFS(nozzleSlide[1]), nullptr},
+    {"nozzle_speed", T_FLOAT, 0.1f, 100, 5, OFS(nozzleSpeed), nullptr},
+    {"nozzle_speed_z", T_FLOAT, 0.1f, 50, 1, OFS(nozzleSpeedZ), nullptr},
+    {"nozzle_off_check", T_BOOL, 0, 1, 1, OFS(nozzleOffCheck), nullptr},
+    {"nozzle_home_z", T_BOOL, 0, 1, 1, OFS(nozzleHomeZ), nullptr},
+    {"nozzle_cur", T_FLOAT, 0, 1700, 1300, OFS(nozzleCur), nullptr},
+    {"nozzle_fullstep", T_BOOL, 0, 1, 1, OFS(nozzleFullstep), nullptr},
+    {"nozzle_spread", T_BOOL, 0, 1, 1, OFS(nozzleSpread), nullptr},
     {"nozzle_wait_ms", T_U16, 0, 5000, 200, OFS(nozzleWaitMs), nullptr},
     {"nozzle_sensor_invert", T_BOOL, 0, 1, 0, OFS(nozzleSensorInvert), nullptr},
     {"nozzle_bit_1", T_U8, 0, 7, 0, OFS(nozzleBit[0]), nullptr},
@@ -163,10 +203,12 @@ static const Row ROWS[] = {
     {"loadcell_x", T_FLOAT, -1000, 2000, 0, OFS(loadcellPos[0]), nullptr},
     {"loadcell_y", T_FLOAT, -1000, 2000, 0, OFS(loadcellPos[1]), nullptr},
     {"loadcell_height", T_FLOAT, -50, 200, 0, OFS(loadcellHeight), nullptr},
-    {"loadcell_speed", T_FLOAT, 0.1f, 50, 3, OFS(loadcellSpeed), nullptr},
-    {"loadcell_slow", T_FLOAT, 0.02f, 10, 0.3f, OFS(loadcellSlow), nullptr},
+    {"loadcell_speed", T_FLOAT, 0.1f, 50, 1, OFS(loadcellSpeed), nullptr},
+    {"loadcell_slow", T_FLOAT, 0.02f, 10, 0.1f, OFS(loadcellSlow), nullptr},
     {"loadcell_backoff", T_FLOAT, 0.1f, 10, 0.5f, OFS(loadcellBackoff), nullptr},
     {"loadcell_depth", T_FLOAT, 0.5f, 30, 4, OFS(loadcellDepth), nullptr},
+    {"lc_trigger_nozzle", T_FLOAT, 1, 5000, 3, OFS(lcTriggerNozzle), nullptr},
+    {"lc_trigger_paste", T_FLOAT, 1, 5000, 30, OFS(lcTriggerPaste), nullptr},
 };
 static const uint8_t ROW_COUNT = sizeof(ROWS) / sizeof(ROWS[0]);
 
@@ -324,14 +366,64 @@ void GeneralSettings::setDefaults()
     }
 }
 
-static void onKey(const char *key, const char *value, void *)
+// Until 26 Nov 2026 the rack was slot 1 and the last slot (nozzle_first_x/_y, nozzle_last_x/_y), the others
+// spaced evenly: such a file gets nozzle_y (the middle of both) and every nozzle_x_n from them
+struct OldRack
 {
+    float v[4] = {0, 0, 0, 0}; // first x, first y, last x, last y
+    bool old = false, newY = false, newX = false;
+    float reach[2] = {0, 0}; // old head1_reach / head2_reach (travel from level)
+    bool oldReach[2] = {false, false}, newWorktop[2] = {false, false};
+};
+
+static void onKey(const char *key, const char *value, void *ctx)
+{
+    OldRack &o = *(OldRack *)ctx;
+    static const char *const OLD[] = {"nozzle_first_x", "nozzle_first_y", "nozzle_last_x", "nozzle_last_y"};
+    for (int k = 0; k < 4; k++)
+        if (strcmp(key, OLD[k]) == 0)
+        {
+            o.v[k] = (float)atof(value);
+            o.old = true;
+            return;
+        }
+    for (int k = 0; k < 2; k++)
+    {
+        if (strcmp(key, k ? "head2_reach" : "head1_reach") == 0)
+        {
+            o.reach[k] = (float)atof(value);
+            o.oldReach[k] = true;
+            return;
+        }
+        o.newWorktop[k] |= strcmp(key, k ? "worktop_z_nozzle" : "worktop_z_paste") == 0;
+    }
+    o.newY |= strcmp(key, "nozzle_y") == 0;
+    o.newX |= strncmp(key, "nozzle_x_", 9) == 0;
     const int i = settings.find(key);
     if (i >= 0)
         settings.setValue((uint8_t)i, value); // bad values keep the default
 }
 
-bool GeneralSettings::load() { return storage.readKv(PATH, onKey, nullptr); }
+bool GeneralSettings::load()
+{
+    OldRack o;
+    const bool ok = storage.readKv(PATH, onKey, &o);
+    // Old file: the reach (travel from level) becomes the absolute worktop Z (nozzle: down is -Z)
+    bool converted = false;
+    for (int k = 0; k < 2; k++)
+        if (o.oldReach[k] && !o.newWorktop[k])
+            worktopZ[k] = k ? -o.reach[k] : o.reach[k], converted = true;
+    if (o.old && !o.newY && !o.newX)
+    {
+        const int c = nozzleCount < 1 ? 1 : nozzleCount > 8 ? 8 : nozzleCount;
+        nozzleY = (o.v[1] + o.v[3]) / 2;
+        for (int n = 0; n < c; n++)
+            nozzleX[n] = o.v[0] + (c > 1 ? (float)n / (float)(c - 1) : 0.0f) * (o.v[2] - o.v[0]);
+    }
+    if (converted)
+        save();
+    return ok;
+}
 
 bool GeneralSettings::save()
 {
