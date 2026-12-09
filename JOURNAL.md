@@ -312,3 +312,23 @@ Also the lights now work.
 ![](https://fabricate.hackclub-assets.com/4c01562661b9ca5e18b3a03f45cdab28978e9880241fdb169e5f8bdbc1c9c7db/image-jpeg/IMG_7019.jpeg)
 
 **Total time spent: 3h**
+
+# November 24, 2026: Adding the Nozzle Changer
+<!-- fabricate:entry 3851 -->
+
+I finally managed to finish the Nozzle Changer. It was working but then suddenly stopped which is why I had to recreate the board in which all the sensors (5 Ir Sensor-modules) are combined to one data Cable to make it easier to connect to the Bigtreetech Octopus. It works now and is now also screwed to the main plate.
+
+![](https://fabricate.hackclub-assets.com/9e3ecb68a9fefc8badf6a0cb060319497c97d91c266c7bda595ca063b059f5e7/image-jpeg/IMG_7032.jpeg)
+![](https://fabricate.hackclub-assets.com/f239c51380b3962241edeb25fc55e004c03f54c8e6c8240395e0b31845f7610e/image-jpeg/IMG_7029.jpeg)
+
+**Total time spent: 3h**
+
+# December 9, 2026: Fixed the unopenable Step file & Uploaded the PCB Project
+<!-- fabricate:entry 5633 -->
+
+I had forgotten to upload the PCB Project as a project file.
+![](https://fabricate.hackclub-assets.com/b2cc5d0bf0de5cf930634ac85c3f88dce58dbc7ae231be8ff46e3503166234eb/image-png/image.png)
+
+And I also fixed the step file that wouldn't open (dont know why) but that should work now.
+
+**Total time spent: 30m**
