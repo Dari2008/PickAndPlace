@@ -1180,6 +1180,19 @@ static void testFeederTypes()
     r = cmd("FEEDER SET " + N + " type=none");
     CHECK(lastOk(r));
     CHECK(Record::parse(r[0]).str("type").empty() && Record::parse(r[0]).integer("pockets") == 4);
+    // pin 1 in the tape: names or degrees, saved, a quarter turn per side
+    CHECK(!lastOk(cmd("FEEDER SET " + N + " pin1=up")));
+    CHECK(lastOk(cmd("FEEDER SET " + N + " pin1=left")));
+    {
+        Feeder pf;
+        CHECK(feeders.load((uint8_t)n, pf) && pf.pin1 == 1);
+        CHECK_NEAR(FeederStore::pin1Turn(pf), 90, 1e-3);
+        CHECK(lastOk(cmd("FEEDER SET " + N + " pin1=270")));
+        CHECK(feeders.load((uint8_t)n, pf) && pf.pin1 == 3);
+        CHECK_NEAR(FeederStore::pin1Turn(pf), -90, 1e-3);
+        r = cmd("FEEDER " + N);
+        CHECK(!r.empty() && Record::parse(r[0]).str("pin1") == "right");
+    }
     CHECK(lastOk(cmd("FEEDER DELETE " + N)));
 }
 
@@ -1537,9 +1550,10 @@ static void testActions()
     r = cmd("TEST ORIENT", 60000);
     CHECK(lastOk(r));
     const float dx = field(r, "orient", "dx2"), dy = field(r, "orient", "dy2");
-    // turned to 90 deg; the place uses the offset measured at that angle
-    CHECK_NEAR(field(r, "orient", "target"), 90, 0.01);
-    CHECK(fabsf(field(r, "orient", "rot") - 90) < 45);
+    // only straightened (pin 1 stays as in the tape): the turn is the small error, never a quarter turn;
+    // the place uses the offset measured at that angle
+    CHECK_NEAR(field(r, "orient", "target"), 0, 0.01);
+    CHECK(fabsf(field(r, "orient", "rot")) < 45);
     CHECK(fabsf(field(r, "orient", "rest")) < 0.2); // straight
     CHECK(field(r, "orient", "turns") >= 1 && field(r, "orient", "turns") <= 8);
     CHECK_NEAR(octo.status().pos[OROT], field(r, "orient", "rot"), 0.05);
@@ -1560,6 +1574,18 @@ static void testActions()
         CHECK(fabsf(field(r, "orient", "rest")) < 0.2);
         CHECK(lastOk(cmd("SET cam_bottom_rot_sign " + back)));
     }
+    // pin 1 at the back of feeder 9's tape: the part test turns it half round to the front
+    f.pin1 = 2, f.next = 1;
+    CHECK(feeders.save(f));
+    CHECK(lastOk(cmd("TEST PICK 9", 60000)));
+    r = cmd("TEST ORIENT", 60000);
+    CHECK(lastOk(r) && fabsf(field(r, "orient", "target") - 180) < 0.01 && fabsf(field(r, "orient", "rest")) < 0.2);
+    f.pin1 = 0;
+    CHECK(feeders.save(f));
+    // a wanted rotation: straightened, then turned by it
+    r = cmd("TEST ORIENT angle=90", 60000);
+    CHECK(lastOk(r));
+    CHECK(fabsf(field(r, "orient", "rot") - 90) < 45 && fabsf(field(r, "orient", "rest")) < 0.2);
     // Own part, all in one; the lowest height limits it
     CHECK(lastOk(cmd("SET place_min_z " + std::to_string(5 - settings.reach(1)))));
     r = cmd("TEST PART 0", 60000);

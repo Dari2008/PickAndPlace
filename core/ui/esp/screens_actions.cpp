@@ -148,7 +148,7 @@ void ActionsScreen::draw(Gfx &g)
     rows[2].icon = Icon::Sensor, rows[2].label = "Nozzle height, slow", rows[2].sub = "load cell, 1 mm/s all the way down; saves it";
     rows[3].icon = Icon::Check, rows[3].label = "Check the nozzle on the head", rows[3].sub = "slot sensor, camera, load cell (1 mm/s)";
     rows[4].icon = Icon::Refresh, rows[4].label = "Change nozzle", rows[4].sub = "pick one up, or put it into an empty slot", rows[4].chev = true;
-    rows[5].icon = Icon::Feeders, rows[5].label = "Parts", rows[5].sub = "pick, turn to 90 deg on the camera, place", rows[5].chev = true;
+    rows[5].icon = Icon::Feeders, rows[5].label = "Parts", rows[5].sub = "pick, straighten on the camera, place", rows[5].chev = true;
     rows[6].icon = Icon::Sensor, rows[6].label = "Find mark", rows[6].sub = "top camera, where it looks now";
     rows[7].icon = Icon::Pump, rows[7].label = "Paste dot", rows[7].sub = "0.5 ul where the tip is now";
     rows[8].icon = Icon::Sensor, rows[8].label = "Paste tip height, slow", rows[8].sub = "load cell, 1 mm/s all the way down; saves it";
@@ -522,9 +522,9 @@ void PartTestScreen::action(uint16_t id)
     case PT_ALL:
     {
         if (vac || num.empty())
-            ask("Part on the nozzle", "Turns it to 90 deg on the camera,", "places it at the test place.", [this] { run("TEST PART 0", "running"); });
+            ask("Part on the nozzle", "Straightens it on the camera (pin 1", "stays), places it at the test place.", [this] { run("TEST PART 0", "running"); });
         else
-            ask("Feeder " + num, "Picks, turns it to 90 deg on the", "camera, places at the test place.", [this, num] { run("TEST PART " + num, "running"); });
+            ask("Feeder " + num, "Picks, straightens it on the camera", "(pin 1 stays), places it at the test place.", [this, num] { run("TEST PART " + num, "running"); });
         break;
     }
     }

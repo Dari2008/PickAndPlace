@@ -67,6 +67,7 @@ FeederInfo feederFrom(const Record &r)
     f.advance = r.num("advance");
     f.teeth = (int)r.integer("teeth");
     f.partHeight = r.num("part_height");
+    f.pin1 = r.str("pin1").empty() ? "front" : r.str("pin1");
     f.next = r.integer("next", 1);
     f.pocketCount = r.integer("pockets");
     f.type = r.str("type");

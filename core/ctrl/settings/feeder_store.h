@@ -40,6 +40,8 @@ struct Feeder
     float advance;   // deg, E0 (when teeth = 0)
     uint8_t teeth;   // teeth per advance, 0 = use `advance`
     float partHeight; // mm: the part's height; a job sets it down this much higher (the test place ignores it)
+    uint8_t pin1;     // where pin 1 points in the tape, seen from above: 0 front (-X, the controller), 1 left (+Y),
+                      // 2 back (+X), 3 right (-Y). At 0 deg on the board pin 1 points to the front.
     uint8_t next;    // 1-based
     char part[FEEDER_PART_LEN + 1];
     char tag[FEEDER_TAG_LEN + 1]; // "" = no tag known
@@ -102,6 +104,10 @@ public:
     static float advanceDeg(const Feeder &f);
     // What E0 is told to turn per advance: advanceDeg + feeder_extra_deg (motor degrees, through the gears)
     static float moveDeg(const Feeder &f);
+    // How far the nozzle turns the part so its pin 1 points to the front (= the board's 0 deg): 0 / 90 / 180 / -90
+    static float pin1Turn(const Feeder &f);
+    static const char *pin1Name(uint8_t pin1);  // "front" "left" "back" "right"
+    static int parsePin1(const char *v);         // a name or degrees (0 / 90 / 180 / 270 / -90); -1 = invalid
     // Motor degrees per feed wheel degree: motor 17T -> 12T|18T -> 15T -> 20T -> 24T idler -> 40T (feeder.py)
     static constexpr float E0_GEAR = (12.0f / 17) * (15.0f / 18) * (20.0f / 15) * (40.0f / 20);
 

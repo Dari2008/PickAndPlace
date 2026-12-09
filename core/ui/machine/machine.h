@@ -52,6 +52,7 @@ struct FeederInfo
     float pos = 0, advance = 0; // advance: degrees actually turned
     int teeth = 0;              // teeth per advance (0 = degrees only)
     float partHeight = 0;       // mm (feeder file part_height)
+    std::string pin1 = "front"; // pin 1 in the tape: front (-X, controller) / left / back / right
     int next = 1, pocketCount = 0;
     std::vector<Pocket> pockets; // filled by loadFeeder()
 };

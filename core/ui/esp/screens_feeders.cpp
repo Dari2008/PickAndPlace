@@ -144,7 +144,7 @@ void FeederScreen::draw(Gfx &g)
         return;
     }
     char t[32];
-    std::vector<Row> rows(13);
+    std::vector<Row> rows(14);
     rows[0].label = "Feeder type", rows[0].value = typeName_.empty() ? "manual" : typeName_, rows[0].chev = true;
     rows[0].sub = f_.type.empty() ? "pockets taught one by one" : "pockets calculated from the dot";
     rows[1].label = "Teach dot", rows[1].icon = Icon::Move, rows[1].iconColor = th::ACCENT, rows[1].chev = true;
@@ -169,7 +169,8 @@ void FeederScreen::draw(Gfx &g)
     rows[10].label = "Live top camera", rows[10].icon = Icon::Sensor, rows[10].sub = "QR code and pockets in the picture", rows[10].chev = true;
     snprintf(t, sizeof(t), "%.2f mm", f_.partHeight);
     rows[11].label = "Part height", rows[11].value = t, rows[11].sub = "a job places it this much higher (not the test)";
-    rows[12].label = "Delete feeder", rows[12].icon = Icon::Trash, rows[12].iconColor = th::BAD, rows[12].labelColor = th::BAD;
+    rows[12].label = "Pin 1 in the tape", rows[12].value = f_.pin1, rows[12].sub = "seen from the controller · tap to change";
+    rows[13].label = "Delete feeder", rows[13].icon = Icon::Trash, rows[13].iconColor = th::BAD, rows[13].labelColor = th::BAD;
     list_.draw(g, FD_ROWS, rows, 25, 35);
 }
 
@@ -303,6 +304,17 @@ void FeederScreen::action(uint16_t id)
         break;
     }
     case 12:
+    {
+        // front -> left -> back -> right -> front
+        static const char *const NEXT[][2] = {{"front", "left"}, {"left", "back"}, {"back", "right"}, {"right", "front"}};
+        std::string to = "left";
+        for (auto &nx : NEXT)
+            if (f_.pin1 == nx[0])
+                to = nx[1];
+        feederCmd("FEEDER SET " + n + " pin1=" + to, "Pin 1 changed");
+        break;
+    }
+    case 13:
         dialog.open("Delete feeder " + num2(f_.num) + "?", "/feeders/feeder" + num2(f_.num) + ".txt is removed", "from the SD card.",
                     {{"No", Kind::Normal, nullptr},
                      {"Delete", Kind::Danger, [n] {

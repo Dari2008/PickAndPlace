@@ -1689,6 +1689,7 @@ bool Runner::pick(uint8_t idx)
     const float advance = FeederStore::moveDeg(feeder);
     const bool advanceAfter = pocket >= feeder.pocketCount;
     partH_ = feeder.partHeight; // set down this much higher
+    pinTurn_ = FeederStore::pin1Turn(feeder); // pin 1 as it lies in the tape -> front (the board's 0 deg)
     feeder.next = advanceAfter ? 1 : pocket + 1;
     feeders.save(feeder); // remembered even if the job stops now
 
@@ -1770,7 +1771,7 @@ bool Runner::place(const Part &part)
     head_ = 2;
     if (!holding_)
         return fail(PSTR("PLACE without a picked part"), lineNo_);
-    float rotation = part.rotation + fidRot_;
+    float rotation = part.rotation + fidRot_ + pinTurn_;
     float corr[2] = {0, 0};
     bool measured = false; // the bottom camera saw the part: its offset already contains the nozzle's
     if (settings.visionParts && vision::available(vision::BOTTOM))

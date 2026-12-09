@@ -190,6 +190,7 @@ private:
     bool holding_;
     bool atCam_ = false; // at the camera Z over the bottom camera: back to the way in before going up
     float partH_ = 0; // part height of the feeder it was picked from (feeder file part_height)
+    float pinTurn_ = 0; // turn that brings pin 1 of the picked part to the front (feeder file pin1)
     bool pasteRetracted_ = false; // pulled back after the last dot (kept between jobs: it is physical)
     bool pauseReq_, contReq_;
     uint8_t abort_; // ABORT_*

@@ -6,9 +6,10 @@
 //   TEST CHANGE <n> [cam=1] [touch=1]   pick up slot n (puts the current one back first), then CHECK
 //   TEST PUT <n>                     put the nozzle on the head into the empty slot n (its name / offsets go with it)
 //   TEST PICK <feeder>               pump on, next pocket of the feeder, vacuum check
-//   TEST ORIENT [turn=1] [angle=90]  part on the nozzle: Z to the camera height, then over the bottom camera; offset +
-//                                    angle; turn the part to `angle` (deg), look again (fine turn, at most 2 x): the
-//                                    offset at that angle is what PLACE uses
+//   TEST ORIENT [turn=1] [angle=]    part on the nozzle: Z to the camera height, then over the bottom camera; offset +
+//                                    angle; straighten it (only the small error, -45..45), then turn by `angle` (deg;
+//                                    default: the picked feeder's pin1 turn, so pin 1 points to the front; 0 for your own part),
+//                                    look again (fine turn): the offset at that angle is what PLACE uses
 //   TEST PLACE                       place it at test_place_x / _y / _z, offset corrected, at the ORIENT angle
 //   TEST PART <feeder|0>             PICK (0 = the part is on the nozzle already), ORIENT, PLACE
 //
@@ -40,6 +41,7 @@ namespace
         bool valid = false;
         float dx = 0, dy = 0, rot = 0;
     } held;
+    float pickedTurn = 0; // pin1 turn of the feeder TEST PICK took the part from (0: own part)
 
     struct Run
     {
@@ -272,6 +274,7 @@ namespace
         if (!f.pocketCount)
             return run.fail("feeder has no pockets");
         held.valid = false;
+        pickedTurn = FeederStore::pin1Turn(f);
         const uint8_t pocket = f.next >= 1 && f.next <= f.pocketCount ? f.next : 1;
         const bool last = pocket >= f.pocketCount;
         float x = f.pockets[pocket - 1].x, y = f.pockets[pocket - 1].y;
@@ -475,7 +478,7 @@ void cmdTest(Port &port, Args &args)
     Targets targets;
     Run run;
     bool bad = false;
-    float cam = 1, touchIt = 1, turn = 1, speed = TOUCH_SPEED, num = -1, angle = 90;
+    float cam = 1, touchIt = 1, turn = 1, speed = TOUCH_SPEED, num = -1, angle = NAN;
     args.kv(PSTR("cam"), cam, bad);
     args.kv(PSTR("touch"), touchIt, bad);
     args.kv(PSTR("turn"), turn, bad);
@@ -509,7 +512,7 @@ void cmdTest(Port &port, Args &args)
     else if (args.is(1, PSTR("PICK")) && hasNum)
         ok = pick(p, run, (int)num);
     else if (args.is(1, PSTR("ORIENT")))
-        ok = orient(p, run, turn != 0, angle);
+        ok = orient(p, run, turn != 0, std::isnan(angle) ? pickedTurn : angle);
     else if (args.is(1, PSTR("PLACE")))
         ok = place(p, run);
     else if (args.is(1, PSTR("PART")) && hasNum)
@@ -518,10 +521,12 @@ void cmdTest(Port &port, Args &args)
             run.err = "test place position not set (Calibration > Positions)"; // before anything is picked
         else
         {
+            if (num < 1)
+                pickedTurn = 0; // own part: as you hold it
             ok = num < 1 || pick(p, run, (int)num);
             if (ok && num >= 1 && partSeen() == 0)
                 ok = run.fail("no part on the nozzle (vacuum)");
-            ok = ok && orient(p, run, turn != 0, angle) && place(p, run);
+            ok = ok && orient(p, run, turn != 0, std::isnan(angle) ? pickedTurn : angle) && place(p, run);
         }
     }
     else

@@ -140,6 +140,11 @@ static void onFeederKey(const char *key, const char *value, void *ctx)
         f.teeth = constrain(atoi(value), 0, 255);
     else if (!strcmp_P(key, PSTR("part_height")))
         f.partHeight = constrain((float)atof(value), 0.0f, 50.0f);
+    else if (!strcmp_P(key, PSTR("pin1")))
+    {
+        const int v = FeederStore::parsePin1(value);
+        f.pin1 = v < 0 ? 0 : (uint8_t)v;
+    }
     else if (!strcmp_P(key, PSTR("next")))
         f.next = constrain(atoi(value), 1, 255);
     else if (!strcmp_P(key, PSTR("part")))
@@ -186,6 +191,7 @@ bool FeederStore::load(uint8_t num, Feeder &f)
     f.advance = 0.0f;
     f.teeth = 0;
     f.partHeight = 0.0f;
+    f.pin1 = 0;
     f.next = 1;
     f.part[0] = f.tag[0] = f.type[0] = '\0';
     f.hasDot = false;
@@ -221,6 +227,11 @@ bool FeederStore::save(const Feeder &f)
     file.println(f.next);
     file.print(F("part_height = "));
     file.println(f.partHeight, 2);
+    if (f.pin1)
+    {
+        file.print(F("pin1 = "));
+        file.println(pin1Name(f.pin1));
+    }
     if (f.part[0])
     {
         file.print(F("part = "));
@@ -292,6 +303,7 @@ int16_t FeederStore::add()
     f.advance = 0.0f;
     f.teeth = 0;
     f.partHeight = 0.0f;
+    f.pin1 = 0;
     f.next = 1;
     f.part[0] = f.tag[0] = f.type[0] = '\0';
     f.hasDot = false;
@@ -425,6 +437,37 @@ float FeederStore::advanceDeg(const Feeder &f)
         return f.advance;
     const float wheel = settings.feederWheelTeeth ? settings.feederWheelTeeth : 20;
     return f.teeth * 360.0f / wheel;
+}
+
+float FeederStore::pin1Turn(const Feeder &f)
+{
+    static const float TURN[4] = {0.0f, 90.0f, 180.0f, -90.0f}; // counter-clockwise seen from above
+    return TURN[f.pin1 & 3];
+}
+
+const char *FeederStore::pin1Name(uint8_t pin1)
+{
+    static const char *const NAME[4] = {"front", "left", "back", "right"};
+    return NAME[pin1 & 3];
+}
+
+int FeederStore::parsePin1(const char *v)
+{
+    for (int i = 0; i < 4; i++)
+        if (!strcasecmp(v, pin1Name(i)))
+            return i;
+    char *end;
+    const long deg = strtol(v, &end, 10);
+    if (end == v || *end)
+        return -1;
+    switch (((deg % 360) + 360) % 360)
+    {
+    case 0: return 0;
+    case 90: return 1;
+    case 180: return 2;
+    case 270: return 3;
+    }
+    return -1;
 }
 
 float FeederStore::moveDeg(const Feeder &f)

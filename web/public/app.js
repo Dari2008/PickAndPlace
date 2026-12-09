@@ -549,6 +549,8 @@ async function editFeeder(n) {
       <span>Name</span><input id="eName" value="${esc(f.name)}" maxlength="20">
       <span>Part ID</span><input id="ePart" value="${esc(f.part)}" maxlength="12">
       <span>E1 position</span><span class="row"><input id="ePos" type="number" step="0.01" value="${esc(f.pos)}"> mm <button class="small" id="eGoto">Go there</button></span>
+      <span>Pin 1 in the tape</span><span class="row"><select id="ePin1">${['front', 'left', 'back', 'right'].map((v) => `<option value="${v}"${(f.pin1 || 'front') === v ? ' selected' : ''}>${v}</option>`).join('')}</select>
+        <span class="dim">seen from above, standing at the controller (front = -X); a part at 0° on the board has pin 1 at the front</span></span>
       <span>Part height</span><span class="row"><input id="ePartH" type="number" min="0" max="50" step="0.01" value="${esc(f.part_height || 0)}" style="width:90px"> mm <span class="dim">a job places it this much higher</span></span>
       <span>Advance</span><span class="row"><input id="eTeeth" type="number" min="0" step="1" value="${esc(f.teeth || 0)}" style="width:70px"> sprocket holes (4 mm each)
         <span class="dim">(0 = degrees:</span><input id="eAdv" type="number" step="0.1" value="${esc(f.advance)}" style="width:80px"><span class="dim">°)</span>
@@ -581,7 +583,7 @@ async function editFeeder(n) {
     reopen();
   };
   $('#eSave', m).onclick = async () => {
-    const res = await cmd(`FEEDER SET ${n} ${q('name=' + $('#eName', m).value)} ${q('part=' + $('#ePart', m).value)} pos=${+$('#ePos', m).value} part_height=${+$('#ePartH', m).value || 0} ${+$('#eTeeth', m).value > 0 ? 'teeth=' + Math.round(+$('#eTeeth', m).value) : 'advance=' + +$('#eAdv', m).value} next=${+$('#eNext', m).value}`);
+    const res = await cmd(`FEEDER SET ${n} ${q('name=' + $('#eName', m).value)} ${q('part=' + $('#ePart', m).value)} pos=${+$('#ePos', m).value} part_height=${+$('#ePartH', m).value || 0} pin1=${$('#ePin1', m).value} ${+$('#eTeeth', m).value > 0 ? 'teeth=' + Math.round(+$('#eTeeth', m).value) : 'advance=' + +$('#eAdv', m).value} next=${+$('#eNext', m).value}`);
     if (res.ok) { toast('Saved'); loadFeeders(); }
   };
   $('#eGoto', m).onclick = () => cmd(`FEEDER GOTO ${n}`);
@@ -1276,8 +1278,8 @@ function renderCalibrate() {
     },
     tOrient: () => run('TEST ORIENT'),
     tPlace: () => run('TEST PLACE'),
-    tAll: () => run(`TEST PART ${tFeeder()}`, 'Picks, turns the part to 90° over the bottom camera and places it at the test place (offset corrected). Start?'),
-    tOwn: () => run('TEST PART 0', 'Turns the part on the nozzle to 90° over the bottom camera and places it at the test place (offset corrected). Start?'),
+    tAll: () => run(`TEST PART ${tFeeder()}`, 'Picks, straightens the part over the bottom camera (only the small error, pin 1 stays where the tape had it) and places it at the test place (offset corrected). Start?'),
+    tOwn: () => run('TEST PART 0', 'Straightens the part on the nozzle over the bottom camera (only the small error, pin 1 stays) and places it at the test place (offset corrected). Start?'),
     tHere: async () => { const p = P(); await set([['test_place_x', p.x], ['test_place_y', p.y]]); return run('CAL Z TEST'); },
     tStop: async () => { await cmd('HALT'); return 'stopped'; },
     zminPlace: () => run('CAL ZMIN PLACE'),

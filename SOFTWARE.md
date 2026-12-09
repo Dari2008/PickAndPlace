@@ -146,6 +146,12 @@ sensor, the StallGuard stall signals of X, Y and the gantry (sensorless homing, 
   0 / on, from the main assembly and the taught camera / load cell). WS2812 LED strip: 8 mm pitch, pockets 5.6 mm,
   opening X 40..70 -> 4 parts from the back (X 67.2 / 59.2 / 51.2 / 43.2), 2 holes per part, dot X 4 / Y 16.25,
   pocket line Y 7.25.
+- **Pin 1 (`pin1 = front | left | back | right`, `FEEDER SET <n> pin1=`):** where pin 1 points in the tape, seen
+  from above, standing at the controller: front = machine -X, left = +Y, back = +X, right = -Y. Reference (user,
+  4 Dec 2026): a footprint at 0° has pin 1 at the front. A job turns by the placement's rotation + the board's angle
+  + the feeder's pin1 turn (front 0, left +90, back 180, right -90; counter-clockwise from above). The bottom camera
+  only straightens the small error (-45..45°), it never decides where pin 1 is. With pin1 set, leave the planner's
+  rotation correction for that part at 0 (both would add up).
 - **Without QR codes:** `SCAN ASK` (display Feeders → Find feeders, ask each; website *Find feeders, ask each*).
   At every sensor hit E1 waits (`!scan state=asking pos= near=`) for `SCAN USE <n>` (feeder n gets this `pos`),
   `SCAN NEW` (new feeder here) or `SCAN SKIP`. `near` = the feeder taught within 15 mm, or 0. Once every feeder has

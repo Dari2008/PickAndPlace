@@ -90,6 +90,9 @@ forgets them, **OK** shows position, angle and size, **Use it** goes on with the
   - its position on the rail (E1)
   - **Advance**: sprocket holes the tape moves per advance (4 mm each)
   - **Part ID** from the QR code (tap to read it now)
+  - **Pin 1 in the tape**: where pin 1 points as the part lies in the pocket, seen from above standing at the controller
+    (front = machine -X, left = +Y, back = +X, right = -Y); tap to change. A job turns the part so pin 1 points to the
+    front at 0° (the footprints' 0°), plus the placement's rotation. The part test uses it too.
   - **Go to feeder**, **Test advance**, **Reverse feed** (one advance back, so tested tape goes back in), **Delete feeder**
 - **Pockets**: **Teach new pocket** (jog the nozzle there and save), **Move here**, **Teach again**, **Pick this
   one next**, **Delete pocket**.
@@ -144,9 +147,9 @@ bottom camera light (NeoPixel ring). **All off** switches everything off.
   - **Nozzle height, slow**: load cell touch-off at 1 mm/s all the way from level
   - **Check the nozzle on the head**: slot sensor, tip in the bottom camera, load cell
   - **Change nozzle**: tap a full slot to pick that nozzle up, an empty one to put the nozzle down there; with camera and load cell check
-  - **Parts**: pick from a feeder (or **Vacuum on** and hold your own part on the nozzle), turn it to 90° over the bottom camera
+  - **Parts**: pick from a feeder (or **Vacuum on** and hold your own part on the nozzle), straighten it over the bottom camera (only the small error, -45..45°: pin 1 stays where the tape had it)
     (Z goes to the camera height first, then over the camera; it looks again after turning and turns finer), place it
-    at the test place (Calibration > Positions) with the offset measured at 90°, or all in one
+    at the test place (Calibration > Positions) with the offset measured at that angle, or all in one
   - **Find mark**, **Paste dot**
 - **Outputs**: as above.
 - **Sensors**, all live:

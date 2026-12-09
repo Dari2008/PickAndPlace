@@ -20,6 +20,7 @@ static void printFeeder(Print &p, const Feeder &f)
     out::flt(p, PSTR("advance"), FeederStore::advanceDeg(f), 2); // the angle actually turned
     out::num(p, PSTR("teeth"), f.teeth);
     out::flt(p, PSTR("part_height"), f.partHeight, 2);
+    out::str(p, PSTR("pin1"), FeederStore::pin1Name(f.pin1)); // pin 1 in the tape (front = -X, the controller)
     out::num(p, PSTR("next"), f.next);
     out::num(p, PSTR("pockets"), f.pocketCount);
     out::str(p, PSTR("tag"), f.tag);
@@ -213,6 +214,16 @@ void cmdFeeder(Port &port, Args &args)
             {
                 strncpy(feeder.tag, v, FEEDER_TAG_LEN);
                 feeder.tag[FEEDER_TAG_LEN] = '\0';
+            }
+            else if (key(PSTR("pin1")))
+            {
+                const int pin = FeederStore::parsePin1(v);
+                if (pin < 0)
+                {
+                    out::error(p, PSTR("pin1: front | left | back | right (or 0 / 90 / 180 / 270)"));
+                    return;
+                }
+                feeder.pin1 = (uint8_t)pin;
             }
             else if (key(PSTR("type")))
             {
